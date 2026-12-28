@@ -115,6 +115,39 @@ pub async fn lookup(state: &AppState, token: &str) -> Option<SessionEntry> {
     }
 }
 
+/// Resolve u/t/s Subsonic credentials against LIVE login sessions.
+///
+/// Feishin (server-type=Navidrome) signs Subsonic-path requests with the
+/// subsonicToken/subsonicSalt our /auth/login response returned — md5 of
+/// the session password, which the session still holds in plaintext.
+/// A matching (username, md5(pw+salt)) pair resolves to those plaintext
+/// credentials so passthrough backends can be relayed to. Returns None
+/// when no live session matches (caller falls through to relay/config
+/// validation).
+pub async fn resolve_session_creds(
+    state: &AppState,
+    username: &str,
+    token: &str,
+    salt: &str,
+) -> Option<ClientAuth> {
+    let sessions = state.inner.sessions.read().await;
+    sessions.values().find_map(|e| {
+        if e.username != username || e.created_at.elapsed() >= SESSION_TTL {
+            return None;
+        }
+        let mut hasher = Md5::new();
+        hasher.update(format!("{}{}", e.password, salt));
+        if hex::encode(hasher.finalize()) == token {
+            Some(ClientAuth::Plain {
+                username: e.username.clone(),
+                password: e.password.clone(),
+            })
+        } else {
+            None
+        }
+    })
+}
+
 fn md5_token_suffix() -> [u8; 16] {
     let mut b = [0u8; 16];
     rand::Rng::fill(&mut rand::thread_rng(), &mut b);
@@ -322,5 +355,45 @@ db_path = "unused.db"
         let entry = lookup(&state, token).await.expect("fresh session resolves");
         assert_eq!(entry.username, "missael");
         assert!(lookup(&state, "nonexistent").await.is_none());
+    }
+
+    // RED (written before implementation): Feishin-as-Navidrome sends
+    // u/t/s built from the /auth/login response's subsonicToken/
+    // subsonicSalt (md5 of the session password). Expected: such a
+    // request resolves to the session's PLAINTEXT credentials so
+    // passthrough backends can be relayed to; a wrong token/salt does
+    // NOT match.
+    #[tokio::test]
+    async fn subsonic_token_resolves_live_session_plaintext() {
+        let state = test_state().await;
+        let password = "sespw";
+        let salt = "123";
+        let t = {
+            use md5::{Digest, Md5};
+            let mut h = Md5::new();
+            h.update(format!("{password}{salt}"));
+            hex::encode(h.finalize())
+        };
+        // Wrong salt first: must not resolve.
+        let wrong = resolve_session_creds(&state, "missael", &t, "999").await;
+        assert!(wrong.is_none(), "wrong salt must not match a session");
+        state.inner.sessions.write().await.insert(
+            "tok1".into(),
+            SessionEntry {
+                username: "missael".into(),
+                password: password.into(),
+                created_at: Instant::now(),
+            },
+        );
+        let creds = resolve_session_creds(&state, "missael", &t, salt)
+            .await
+            .expect("session-derived token must resolve");
+        match creds {
+            ClientAuth::Plain { username, password } => {
+                assert_eq!(username, "missael");
+                assert_eq!(password, password);
+            }
+            other => panic!("expected Plain, got {:?}", other),
+        }
     }
 }
