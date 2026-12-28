@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -264,7 +264,9 @@ pub fn merge_album_lists(
 pub fn merge_search_results(
     responses: Vec<(usize, Value)>,
     artist_count: usize,
+    album_offset: usize,
     album_count: usize,
+    song_offset: usize,
     song_count: usize,
 ) -> Value {
     let mut all_artists = Vec::new();
@@ -305,16 +307,49 @@ pub fn merge_search_results(
         an.to_lowercase().cmp(&bn.to_lowercase())
     });
     all_artists.truncate(artist_count);
-    all_albums.truncate(album_count);
-    all_songs.truncate(song_count);
+
+    // Albums/songs: dedup cross-backend duplicates by RAW (de-namespaced) id,
+    // keeping the lower-index backend's entry, then paginate by offset+count.
+    let all_albums = dedup_by_raw_id(all_albums);
+    let all_songs = dedup_by_raw_id(all_songs);
+    let paginated_albums: Vec<Value> = all_albums
+        .into_iter()
+        .skip(album_offset)
+        .take(album_count)
+        .collect();
+    let paginated_songs: Vec<Value> = all_songs
+        .into_iter()
+        .skip(song_offset)
+        .take(song_count)
+        .collect();
 
     serde_json::json!({
         "searchResult3": {
             "artist": all_artists,
-            "album": all_albums,
-            "song": all_songs,
+            "album": paginated_albums,
+            "song": paginated_songs,
         }
     })
+}
+
+/// Collapse cross-backend duplicates by raw id (the id WITHOUT the backend
+/// namespace). Namespaced ids are unique per backend by construction, so dedup
+/// must key on the de-namespaced value; the lower-index (higher-weight) backend
+/// wins, matching keep_richer_artist's preference direction.
+fn dedup_by_raw_id(items: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let raw_key = item
+            .get("id")
+            .and_then(|i| i.as_str())
+            .and_then(|ns| crate::id::decode_id(ns).ok().map(|(_, raw)| raw))
+            .unwrap_or_else(|| format!("#{}", item.get("name").and_then(|n| n.as_str()).unwrap_or("")));
+        if seen.insert(raw_key) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 /// Merge playlists from multiple backends.
@@ -464,5 +499,72 @@ mod tests {
         assert_eq!(album["song"][0]["albumArtist"], json!("National"));
         assert_eq!(album["song"][0]["artistId"], json!("bc-artist"));
         assert_eq!(album["song"][0]["title"], json!("Bloodbuzz Ohio"));
+    }
+
+    fn album(idx: usize, raw_id: &str, name: &str) -> Value {
+        json!({ "id": raw_id, "name": name, "_backend": idx })
+    }
+
+    #[test]
+    fn offset_window_slices_after_cross_backend_dedup() {
+        // Backend 0 (nav): A, B, C, D, E. Backend 1 (dz): B(dup raw), F.
+        // Deduped global order: A0 B0 C0 D0 E0 F1.
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [
+                album(0, "A", "A"), album(0, "B", "B"), album(0, "C", "C"), album(0, "D", "D"), album(0, "E", "E")
+            ], "song": [] }
+        });
+        let dz = json!({
+            "searchResult3": { "artist": [], "album": [
+                album(1, "B", "B-dup"), album(1, "F", "F")
+            ], "song": [] }
+        });
+
+        // offset=2, count=2 → [C, D], NOT a repeat of page 1 and not a double-offset.
+        let merged = merge_search_results(vec![(0, nav), (1, dz)], 0, 2, 2, 0, 0);
+        let names: Vec<&str> = merged["searchResult3"]["album"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["C", "D"], "page 2 after dedup: {:?}", names);
+    }
+
+    #[test]
+    fn duplicate_raw_id_keeps_lower_backend_entry() {
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [album(0, "X", "X")], "song": [] }
+        });
+        let dz = json!({
+            "searchResult3": { "artist": [], "album": [album(1, "X", "X")], "song": [] }
+        });
+        let merged = merge_search_results(vec![(0, nav), (1, dz)], 0, 0, 10, 0, 10);
+        let albums = merged["searchResult3"]["album"].as_array().unwrap();
+        assert_eq!(albums.len(), 1, "same raw id across backends collapses: {:?}", albums);
+        assert_eq!(albums[0]["id"], json!(encode_id(0, "X")), "lower backend index wins");
+    }
+
+    #[test]
+    fn songs_dedup_and_paginate_independently_of_albums() {
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                json!({ "id": "s1", "title": "one" }),
+                json!({ "id": "s2", "title": "two" }),
+                json!({ "id": "s3", "title": "three" })
+            ] }
+        });
+        let dz = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                json!({ "id": "s2", "title": "two-dup" })
+            ] }
+        });
+        let merged = merge_search_results(vec![(0, nav), (1, dz)], 0, 0, 0, 1, 1);
+        assert_eq!(merged["searchResult3"]["song"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            merged["searchResult3"]["song"][0]["title"],
+            json!("two"),
+            "song window [1,2): deduped [one,two,three], index 1 = two; the dz two-dup collapsed into nav's two"
+        );
     }
 }

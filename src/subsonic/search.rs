@@ -69,7 +69,8 @@ pub async fn search2(
     extra_params.push(("songCount", &sc));
 
     let results = fan_out(state.backends(), "search2", &extra_params).await?;
-    let mut merged = merge_search_results(results, artist_count, album_count, song_count);
+    let mut merged =
+        merge_search_results(results, artist_count, 0, album_count, 0, song_count);
 
     if let Some(sr3) = merged
         .as_object_mut()
@@ -106,14 +107,29 @@ pub async fn search3(
         .get("songCount")
         .and_then(|v| v.parse().ok())
         .unwrap_or(20);
+    let artist_offset: usize = params
+        .raw
+        .get("artistOffset")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let album_offset: usize = params
+        .raw
+        .get("albumOffset")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let song_offset: usize = params
+        .raw
+        .get("songOffset")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
 
     debug!(
-        "search3 query={} artistCount={} albumCount={} songCount={}",
-        query, artist_count, album_count, song_count
+        "search3 query={} artistCount={} albumCount={} songCount={} artistOffset={} albumOffset={} songOffset={}",
+        query, artist_count, album_count, song_count, artist_offset, album_offset, song_offset
     );
 
-    // Try cache first
-    if !query.is_empty() {
+    // Cache path has no offset params: skip it whenever any offset > 0.
+    if !query.is_empty() && artist_offset == 0 && album_offset == 0 && song_offset == 0 {
         if let Ok((artists, albums, songs)) =
             cache_db::search_cached(state.db(), &query, artist_count, album_count, song_count).await
         {
@@ -132,16 +148,37 @@ pub async fn search3(
         }
     }
 
+    // Prefix-window contract: fetch [0, offset+count) from each backend with
+    // offset=0 on the wire, then dedup by raw id and slice [offset, offset+count)
+    // locally. Offset-ignoring backends stay included (include-and-dedup).
+    const MAX_WINDOW: usize = 1000;
+    let artist_window = artist_offset.saturating_add(artist_count).min(MAX_WINDOW);
+    let album_window = album_offset.saturating_add(album_count).min(MAX_WINDOW);
+    let song_window = song_offset.saturating_add(song_count).min(MAX_WINDOW);
+
     let mut extra_params: Vec<(&str, &str)> = vec![("query", &query)];
-    let ac = artist_count.to_string();
-    let alc = album_count.to_string();
-    let sc = song_count.to_string();
+    let ac = artist_window.to_string();
+    let ao = "0".to_string();
+    let alc = album_window.to_string();
+    let alo = "0".to_string();
+    let sc = song_window.to_string();
+    let so = "0".to_string();
     extra_params.push(("artistCount", &ac));
+    extra_params.push(("artistOffset", &ao));
     extra_params.push(("albumCount", &alc));
+    extra_params.push(("albumOffset", &alo));
     extra_params.push(("songCount", &sc));
+    extra_params.push(("songOffset", &so));
 
     let results = fan_out(state.backends(), "search3", &extra_params).await?;
-    let mut merged = merge_search_results(results, artist_count, album_count, song_count);
+    let mut merged = merge_search_results(
+        results,
+        artist_offset.saturating_add(artist_count).min(MAX_WINDOW),
+        album_offset,
+        album_count,
+        song_offset,
+        song_count,
+    );
     canon::apply(&state, &mut merged).await;
 
     Ok(SubsonicResponse::ok(params.format, merged))
