@@ -5,24 +5,51 @@ host = "0.0.0.0"
 port = 4533
 # Log level: error, warn, info, debug, trace
 log_level = "info"
+# Version string reported to clients. Feishin gates features on it;
+# "0.66.0" unlocks OpenSubsonic features clients expect from Navidrome.
+report_version = "0.66.0"
 
-# Users that can connect to Fugue via Subsonic clients
+# Users that can connect to Fugue via Subsonic clients.
+#
+# auth_mode (per backend, default "passthrough"): how backend calls sign.
+#   "passthrough" — the CLIENT's credentials are relayed verbatim; fugue
+#     stores no backend passwords. Requires [auth.relay] below.
+#   "static" — use this backend's own username/password (legacy).
+#   "internal" — sign with the shared [auth.internal] service identity.
+#
+# Per-client auth: when [auth.relay] is set, every client request is
+# validated by a ping to the relay backend using the client's own u/t/s
+# or u/p params (per request, never cached). No [auth.users] needed.
 [auth]
-[[auth.users]]
-username = "admin"
-password = "changeme"
 
-# Backend Navidrome servers
+# REQUIRED when any backend uses auth_mode = "passthrough":
+# the Subsonic endpoint that clients' credentials are validated against.
+[auth.relay]
+url = "http://navidrome:4533"
+
+# Optional: shared service identity for internal-mode backends and for
+# fugue's own calls without client context (cache refresh, health probe).
+# [auth.internal]
+# username = "fugue-internal"
+# password = "internal-service-password"
+
+# Legacy local-users mode (only when NO [auth.relay] is configured):
+# [[auth.users]]
+# username = "admin"
+# password = "changeme"
+
+# Backend Navidrome servers. With auth_mode = "passthrough" (default)
+# no backend credentials are stored; clients' own credentials are used.
 [[backends]]
 name = "local"
 url = "http://localhost:4533"
-username = "admin"
-password = "admin"
 weight = 10  # Higher weight = preferred for dedup
 
+# auth_mode = "static" backends keep their own credentials:
 # [[backends]]
 # name = "friend1"
 # url = "http://friend1.example.com:4533"
+# auth_mode = "static"
 # username = "fugue"
 # password = "shared-password"
 # weight = 5

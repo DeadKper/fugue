@@ -539,8 +539,20 @@ async fn api_key(config: Config, action: ApiKeyAction) -> anyhow::Result<()> {
 
     match action {
         ApiKeyAction::Create { user, label } => {
-            // Verify user exists in config
-            if !config.auth.users.iter().any(|u| u.username == user) {
+            // Relay mode: keys authenticate via relay ping (stored key is
+            // checked by the relay backend, not here). Config-users mode:
+            // the user must exist in config.
+            if config.auth.relay.is_some() {
+                if !config.auth.users.is_empty()
+                    && !config.auth.users.iter().any(|u| u.username == user)
+                {
+                    eprintln!("User '{}' not found in config auth.users", user);
+                    std::process::exit(1);
+                }
+                eprintln!(
+                    "Note: relay auth is configured — apiKey clients are validated by the relay backend, not by fugue."
+                );
+            } else if !config.auth.users.iter().any(|u| u.username == user) {
                 eprintln!("User '{}' not found in config", user);
                 std::process::exit(1);
             }

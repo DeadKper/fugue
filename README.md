@@ -87,6 +87,31 @@ host = "0.0.0.0"
 port = 4533
 
 [auth]
+
+[auth.relay]
+url = "http://navidrome:4533"
+
+[[backends]]
+name = "my-server"
+url = "http://localhost:4533"
+weight = 10
+```
+
+This is the **relay (passthrough)** setup, this fork's headline mode: clients
+authenticate with their own Navidrome credentials, Fugue validates each
+request by a ping to the relay backend and forwards the client's credentials
+to passthrough backends verbatim — no passwords stored in fugue.toml, and
+per-client permissions apply end to end. Backends default to
+`auth_mode = "passthrough"`; use `auth_mode = "static"` (with the backend's
+own username/password) for servers that shouldn't see client credentials,
+and `auth_mode = "internal"` with `[auth.internal]` for service-owned
+servers. `fugue api-key` clients work only when `auth.users` is also
+configured (relay mode has no proxy-side key store).
+
+Legacy setup (Fugue-managed proxy users, no relay):
+
+```toml
+[auth]
 [[auth.users]]
 username = "admin"
 password = "your-password"
@@ -94,6 +119,7 @@ password = "your-password"
 [[backends]]
 name = "my-server"
 url = "http://localhost:4533"
+auth_mode = "static"
 username = "navidrome-user"
 password = "navidrome-pass"
 weight = 10
@@ -209,12 +235,17 @@ For technical details on the P2P architecture, see `cargo doc` for the `social` 
 | `server.host` | `FUGUE_SERVER_HOST` | `0.0.0.0` | Listen address |
 | `server.port` | `FUGUE_SERVER_PORT` | `4533` | Listen port |
 | `server.log_level` | `FUGUE_SERVER_LOG_LEVEL` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
-| `auth.users[].username` | — | — | Proxy login username |
-| `auth.users[].password` | — | — | Proxy login password |
+| `auth.users[].username` | — | — | Proxy login username (legacy mode) |
+| `auth.users[].password` | — | — | Proxy login password (legacy mode) |
+| `auth.relay.url` | — | — | Subsonic endpoint that validates client credentials per request (required for passthrough backends) |
+| `auth.internal.username` | — | — | Service identity for internal-mode backends |
+| `auth.internal.password` | — | — | Service identity password |
 | `backends[].name` | — | — | Display name for this backend |
 | `backends[].url` | — | — | Backend Subsonic API URL |
-| `backends[].username` | — | — | Backend login username |
-| `backends[].password` | — | — | Backend login password |
+| `backends[].auth_mode` | — | `passthrough` | `passthrough` (relay client creds), `static` (own creds), `internal` (signs with `[auth.internal]`) |
+| `backends[].username` | — | — | Backend login username (static mode) |
+| `backends[].password` | — | — | Backend login password (static mode) |
+| `server.report_version` | — | `0.66.0` | Version string reported to clients (feishin gates features on it) |
 | `backends[].weight` | — | `0` | Source preference for dedup (higher = preferred) |
 | `backends[].quirks` | — | auto | `bandcamp` or `none`. Unset detects `bandcamp.com` |
 | `cache.db_path` | `FUGUE_CACHE_DB_PATH` | `fugue.db` | SQLite database path |
