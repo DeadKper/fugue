@@ -315,18 +315,28 @@ async fn relay_validate(
     if !resp.status().is_success() {
         return Err(FugueError::AuthFailed);
     }
-    let body: Value = resp.json().await.map_err(|_| FugueError::AuthFailed)?;
-    let ok = body
-        .get("subsonic-response")
-        .and_then(|r| r.get("status"))
-        .and_then(|s| s.as_str())
-        .map(|s| s.eq_ignore_ascii_case("ok"))
-        .unwrap_or(false);
+    let body = resp.text().await.map_err(|_| FugueError::AuthFailed)?;
+    // Backends answer ping with either XML (navidrome default) or JSON
+    // (format=json requested); accept both by looking for status="ok".
+    let ok = parse_ping_status(&body);
     if ok {
         Ok(())
     } else {
         Err(FugueError::AuthFailed)
     }
+}
+
+fn parse_ping_status(body: &str) -> bool {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        return v
+            .get("subsonic-response")
+            .and_then(|r| r.get("status"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.eq_ignore_ascii_case("ok"))
+            .unwrap_or(false);
+    }
+    // XML: match the status attribute on subsonic-response
+    body.contains("<subsonic-response") && body.contains("status=\"ok\"")
 }
 
 /// Extractor result: the validated username plus the client credentials
@@ -508,5 +518,21 @@ mod relay_tests {
         p.insert("u".into(), "missael".into());
         assert!(client_auth_from_params(&p).unwrap().is_none());
         assert!(client_auth_from_params(&HashMap::new()).unwrap().is_none());
+
+    /// Regression: navidrome's /rest/ping answers XML by default; the
+    /// first deploy rejected every client because relay_validate only
+    /// parsed JSON. Expected: XML ok passes, XML failed rejects.
+    #[test]
+    fn parse_ping_status_accepts_navidrome_xml_and_rejects_failed() {
+        let xml_ok = r#"<?xml version="1.0" encoding="UTF-8"?>"#
+            .to_string()
+            + r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1"></subsonic-response>"#;
+        assert!(parse_ping_status(&xml_ok));
+        let xml_failed = xml_ok.replace("status=\"ok\"", "status=\"failed\"");
+        assert!(!parse_ping_status(&xml_failed));
+        assert!(parse_ping_status(
+            r#"{"subsonic-response":{"status":"ok"}}"#
+        ));
+    }
     }
 }
