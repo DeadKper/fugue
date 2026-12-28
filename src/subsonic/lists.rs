@@ -102,7 +102,7 @@ pub async fn get_album_list2(
     // Serve from cache for sortable types
     let cacheable = matches!(
         list_type.as_str(),
-        "newest" | "alphabeticalByName" | "alphabeticalByArtist" | "byYear"
+        "newest" | "alphabeticalByName" | "alphabeticalByArtist"
     );
     if cacheable && any_cache_fresh(&state).await {
         let albums = cache_db::get_all_albums_deduped(state.db(), &list_type, size, offset).await?;
