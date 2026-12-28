@@ -7,6 +7,7 @@ use crate::cache;
 use crate::error::FugueError;
 use crate::state::AppState;
 use crate::subsonic::auth::AuthenticatedUser;
+use crate::subsonic::session::FlexAuth;
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
 
@@ -48,7 +49,7 @@ pub async fn get_license(
 }
 
 pub async fn get_user(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     let username = params

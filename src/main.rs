@@ -188,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| format!("fugue={log_level},tower_http={log_level}").into());
 
     tracing_subscriber::fmt().with_env_filter(filter).init();
+    subsonic::response::set_report_version(&config.server.report_version);
 
     if let Err(msg) = config.validate_auth() {
         eprintln!("Invalid config in '{}': {msg}", config_path);

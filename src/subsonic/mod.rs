@@ -199,7 +199,8 @@ async fn fallback_handler(req: axum::extract::Request) -> axum::response::Respon
         tracing::warn!("unhandled endpoint: {}", path);
     }
     let body = format!(
-        r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="fugue" serverVersion="0.1.0" openSubsonic="true"></subsonic-response>"#,
+        r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="fugue" serverVersion="{}" openSubsonic="true"></subsonic-response>"#,
+        crate::subsonic::response::report_version(),
     );
     axum::response::Response::builder()
         .header("content-type", "text/xml; charset=utf-8")

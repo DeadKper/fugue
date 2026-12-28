@@ -1,7 +1,21 @@
+use std::sync::OnceLock;
+
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
 use crate::subsonic::params::ResponseFormat;
+
+/// Version string reported to clients (server.report_version). Set once at
+/// startup; defaults to "0.66.0" (feishin gates features on it).
+static REPORT_VERSION: OnceLock<String> = OnceLock::new();
+
+pub fn set_report_version(v: &str) {
+    let _ = REPORT_VERSION.set(v.to_string());
+}
+
+pub fn report_version() -> &'static str {
+    REPORT_VERSION.get().map(String::as_str).unwrap_or("0.66.0")
+}
 
 /// Wrap a subsonic response body and serialize to the client's requested format.
 pub struct SubsonicResponse {
@@ -27,6 +41,7 @@ impl SubsonicResponse {
 
 impl IntoResponse for SubsonicResponse {
     fn into_response(self) -> Response {
+        let SERVER_VERSION = report_version();
         match self.format {
             ResponseFormat::Json | ResponseFormat::Jsonp(_) => {
                 let mut wrapper = json!({
@@ -34,7 +49,7 @@ impl IntoResponse for SubsonicResponse {
                         "status": "ok",
                         "version": "1.16.1",
                         "type": "fugue",
-                        "serverVersion": "0.1.0",
+                        "serverVersion": SERVER_VERSION,
                         "openSubsonic": true
                     }
                 });
@@ -74,9 +89,16 @@ impl IntoResponse for SubsonicResponse {
 }
 
 fn build_xml_response(body: &Value) -> String {
+    let SERVER_VERSION = report_version();
     let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     xml.push('\n');
-    xml.push_str(r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="fugue" serverVersion="0.1.0" openSubsonic="true">"#);
+    xml.push_str(
+        format!(
+            r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="fugue" serverVersion="{}" openSubsonic="true">"#,
+            report_version()
+        )
+        .as_str(),
+    );
 
     if let Some(obj) = body.as_object() {
         for (key, value) in obj {

@@ -13,6 +13,7 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use crate::error::FugueError;
+use crate::subsonic::auth::AuthenticatedUser;
 use crate::proxy::backend::{AuthSource, ClientAuth};
 use crate::state::{AppState, SessionEntry};
 
@@ -217,6 +218,38 @@ impl axum::extract::FromRequestParts<AppState> for NavidromeAuth {
         Ok(NavidromeAuth {
             username: entry.username,
             password: entry.password,
+        })
+    }
+}
+
+
+/// Auth for /rest/ endpoints that may authenticate EITHER via Subsonic
+/// params (u/t/s, relayed) OR via the Navidrome session header. Feishin
+/// with server-type=Navidrome sends only x-nd-authorization.
+#[derive(Debug, Clone)]
+pub struct FlexAuth {
+    pub username: String,
+    pub auth_source: AuthSource,
+}
+
+impl axum::extract::FromRequestParts<AppState> for FlexAuth {
+    type Rejection = FugueError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if parts.headers.contains_key("x-nd-authorization") {
+            let nav = NavidromeAuth::from_request_parts(parts, state).await?;
+            return Ok(FlexAuth {
+                username: nav.username.clone(),
+                auth_source: nav.auth_source(),
+            });
+        }
+        let sub = <AuthenticatedUser as axum::extract::FromRequestParts<AppState>>::from_request_parts(parts, state).await?;
+        Ok(FlexAuth {
+            auth_source: sub.auth_source(),
+            username: sub.username,
         })
     }
 }
