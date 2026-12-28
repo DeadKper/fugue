@@ -7,6 +7,7 @@
 //! The inner data is wrapped in `Arc` so cloning `AppState` is cheap
 //! (just a reference count bump).
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use iroh::Endpoint;
@@ -23,12 +24,23 @@ pub struct AppState {
     pub inner: Arc<AppStateInner>,
 }
 
+/// A validated Navidrome-style login session.
+#[derive(Clone, Debug)]
+pub struct SessionEntry {
+    pub username: String,
+    pub password: String,
+    pub created_at: std::time::Instant,
+}
+
 pub struct AppStateInner {
     pub config: Config,
     pub backends: Vec<BackendClient>,
     pub db: SqlitePool,
     /// Shared client for relay validation (per-request credential checks).
     pub http: reqwest::Client,
+    /// Navidrome-style login sessions: opaque token -> entry.
+    /// Nothing but fugue validates the token (feishin round-trips it).
+    pub sessions: tokio::sync::RwLock<HashMap<String, SessionEntry>>,
     pub health: HealthRegistry,
     pub iroh: OnceLock<Endpoint>,
     pub social: OnceLock<SocialHandle>,
@@ -48,6 +60,7 @@ impl AppState {
                 backends,
                 db,
                 http: reqwest::Client::new(),
+                sessions: tokio::sync::RwLock::new(HashMap::new()),
                 health,
                 iroh: OnceLock::new(),
                 social: OnceLock::new(),
