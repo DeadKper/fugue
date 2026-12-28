@@ -1,6 +1,7 @@
 use axum::extract::State;
 use axum::response::IntoResponse;
 use serde_json::json;
+use std::collections::HashMap;
 use tracing::debug;
 
 use crate::cache::db as cache_db;
@@ -48,8 +49,9 @@ pub async fn get_album_list(
         return Ok(SubsonicResponse::ok(params.format, body));
     }
 
-    let extra: Vec<(&str, &str)> = vec![("type", &list_type)];
-    let results = fan_out(state.backends(), "getAlbumList", &extra).await?;
+    let extra = filter_params(&params.raw, "type", &list_type);
+    let extra_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let results = fan_out(state.backends(), "getAlbumList", &extra_refs).await?;
     let mut merged = merge_album_lists(results, &list_type, size, offset);
 
     // Rename albumList2 to albumList for this endpoint
@@ -115,12 +117,77 @@ pub async fn get_album_list2(
         }
     }
 
-    let extra: Vec<(&str, &str)> = vec![("type", &list_type)];
-    let results = fan_out(state.backends(), "getAlbumList2", &extra).await?;
+    let extra = filter_params(&params.raw, "type", &list_type);
+    let extra_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let results = fan_out(state.backends(), "getAlbumList2", &extra_refs).await?;
     let mut merged = merge_album_lists(results, &list_type, size, offset);
     canon::apply(&state, &mut merged).await;
 
     Ok(SubsonicResponse::ok(params.format, merged))
+}
+
+/// Filter raw client params down to the type key plus filter params (genre,
+/// fromYear, toYear, ...), dropping auth/standard keys and pagination keys
+/// (size/offset/musicFolderId stay merge-local so merge_album_lists' slicing
+/// remains the single pagination authority).
+fn filter_params(raw: &HashMap<String, String>, type_key: &str, type_value: &str) -> Vec<(String, String)> {
+    const SKIP: &[&str] = &[
+        "u", "t", "s", "p", "v", "c", "f", "format", "apiKey",
+        "size", "offset", "musicFolderId",
+    ];
+    let mut out: Vec<(String, String)> = vec![(type_key.to_string(), type_value.to_string())];
+    for (k, v) in raw {
+        if SKIP.contains(&k.as_str()) {
+            continue;
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn by_genre_forwards_genre_and_drops_standard_and_pagination_keys() {
+        let mut raw = HashMap::new();
+        raw.insert("type".into(), "byGenre".into());
+        raw.insert("genre".into(), "Rock".into());
+        raw.insert("size".into(), "20".into());
+        raw.insert("offset".into(), "40".into());
+        raw.insert("musicFolderId".into(), "1".into());
+        raw.insert("u".into(), "missael".into());
+        raw.insert("t".into(), "abc".into());
+        raw.insert("s".into(), "salt".into());
+        raw.insert("v".into(), "1.16.1".into());
+        raw.insert("c".into(), "feishin".into());
+        raw.insert("f".into(), "json".into());
+        raw.insert("apiKey".into(), "key".into());
+
+        let extra = filter_params(&raw, "type", "byGenre");
+        let keys: Vec<&str> = extra.iter().map(|(k, _)| k.as_str()).collect();
+
+        assert!(keys.contains(&"genre"), "genre must be forwarded: {:?}", keys);
+        for banned in ["size", "offset", "musicFolderId", "u", "t", "s", "p", "v", "c", "f", "format", "apiKey"] {
+            assert!(!keys.contains(&banned), "{} must NOT be forwarded: {:?}", banned, keys);
+        }
+    }
+
+    #[test]
+    fn by_year_forwards_year_window() {
+        let mut raw = HashMap::new();
+        raw.insert("type".into(), "byYear".into());
+        raw.insert("fromYear".into(), "2024".into());
+        raw.insert("toYear".into(), "2026".into());
+        raw.insert("size".into(), "20".into());
+        raw.insert("offset".into(), "0".into());
+
+        let extra = filter_params(&raw, "type", "byYear");
+        let keys: Vec<&str> = extra.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.contains(&"fromYear") && keys.contains(&"toYear"), "{:?}", keys);
+        assert!(!keys.contains(&"size") && !keys.contains(&"offset"), "{:?}", keys);
+    }
 }
 
 /// Resolve starred albums from local favorites DB by fetching metadata from backends.
