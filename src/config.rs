@@ -40,6 +40,14 @@ pub struct ServerConfig {
     pub port: u16,
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// serverVersion reported to clients. 0.66.0 unlocks OpenSubsonic
+    /// feature gating in Feishin (BFR/TAGS/queue-v2 thresholds at 0.48-0.61).
+    #[serde(default = "default_report_version")]
+    pub report_version: String,
+}
+
+fn default_report_version() -> String {
+    "0.66.0".into()
 }
 
 fn default_log_level() -> String {
@@ -58,8 +66,14 @@ fn default_port() -> u16 {
 pub struct BackendConfig {
     pub name: String,
     pub url: String,
-    pub username: String,
-    pub password: String,
+    /// Static backend credentials. None for passthrough (relay-mode) backends.
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// `passthrough` (default): relay the client's own credentials to this
+    /// backend per request. `static`: sign with the backend's own creds.
+    /// `internal`: sign with the shared [auth.internal] service identity.
+    #[serde(default)]
+    pub auth_mode: Option<String>,
     #[serde(default)]
     pub weight: i32,
     /// `bandcamp` forces the Bandcamp accommodations. `none` disables
@@ -70,7 +84,23 @@ pub struct BackendConfig {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct AuthConfig {
+    /// Local Subsonic users. Optional in relay mode (validation happens
+    /// upstream); kept for static/legacy setups.
+    #[serde(default)]
     pub users: Vec<UserCredential>,
+    /// Where to relay client credentials for validation (required when any
+    /// backend is passthrough). Usually the navidrome URL.
+    #[serde(default)]
+    pub relay: Option<RelayConfig>,
+    /// Shared service identity for internal callers (cache refresh, health
+    /// probe, `fugue check`).
+    #[serde(default)]
+    pub internal: Option<UserCredential>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct RelayConfig {
+    pub url: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -178,5 +208,177 @@ impl Config {
         figment = figment.merge(Env::prefixed("FUGUE_").split("_"));
 
         figment.extract()
+    }
+
+    /// Validate auth-related invariants. Called after load (and in tests).
+    /// Passthrough backends need a relay URL; static backends need creds;
+    /// internal backends need [auth.internal]; unknown modes are errors.
+    pub fn validate_auth(&self) -> Result<(), String> {
+        let relay_configured = self.auth.relay.as_ref().is_some_and(|r| !r.url.is_empty());
+        for bc in &self.backends {
+            let mode = bc.auth_mode.as_deref().unwrap_or("passthrough");
+            match mode {
+                "passthrough" => {
+                    if !relay_configured {
+                        return Err(format!(
+                            "backend '{}' has auth_mode=passthrough but [auth.relay] url is not set",
+                            bc.name
+                        ));
+                    }
+                    if bc.username.is_some() || bc.password.is_some() {
+                        return Err(format!(
+                            "backend '{}' has auth_mode=passthrough but also username/password — remove them (passthrough relays the client's credentials)",
+                            bc.name
+                        ));
+                    }
+                }
+                "static" => {
+                    if bc.username.is_none() || bc.password.is_none() {
+                        return Err(format!(
+                            "backend '{}' has auth_mode=static but is missing username or password",
+                            bc.name
+                        ));
+                    }
+                }
+                "internal" => {
+                    let internal = self.auth.internal.as_ref();
+                    let ok = internal.is_some_and(|i| !i.username.is_empty() && !i.password.is_empty());
+                    if !ok {
+                        return Err(format!(
+                            "backend '{}' has auth_mode=internal but [auth.internal] username/password is missing",
+                            bc.name
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "backend '{}' has unknown auth_mode '{}' (expected passthrough | static | internal)",
+                        bc.name, other
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_config(backends_toml: &str, auth_toml: &str) -> Config {
+        let raw = format!(
+            r#"
+[server]
+host = "127.0.0.1"
+port = 4533
+{auth_toml}
+[[backends]]
+name = "nav"
+url = "http://navidrome:4533"
+{backends_toml}
+"#
+        );
+        let figment = Figment::new().merge(Toml::string(&raw));
+        figment.extract().unwrap()
+    }
+
+    #[test]
+    fn passthrough_without_relay_url_fails() {
+        let config = base_config(
+            r#"auth_mode = "passthrough""#,
+            "[auth]\n",
+        );
+        assert_eq!(
+            config.validate_auth(),
+            Err("backend 'nav' has auth_mode=passthrough but [auth.relay] url is not set".into()),
+        );
+    }
+
+    #[test]
+    fn passthrough_with_relay_and_no_creds_is_valid() {
+        let config = base_config(
+            r#"auth_mode = "passthrough""#,
+            r#"[auth]
+[auth.relay]
+url = "http://navidrome:4533"
+"#
+        );
+        assert_eq!(config.validate_auth(), Ok(()));
+    }
+
+    #[test]
+    fn passthrough_with_static_creds_is_rejected() {
+        let config = base_config(
+            r#"auth_mode = "passthrough"
+username = "bob"
+password = "x""#,
+            r#"[auth]
+[auth.relay]
+url = "http://navidrome:4533"
+"#
+        );
+        let msg = config.validate_auth().unwrap_err();
+        assert!(msg.contains("passthrough but also username/password"), "got: {msg}");
+    }
+
+    #[test]
+    fn static_requires_creds() {
+        let config = base_config(
+            r#"auth_mode = "static""#,
+            "[auth]\n",
+        );
+        assert_eq!(
+            config.validate_auth(),
+            Err("backend 'nav' has auth_mode=static but is missing username or password".into()),
+        );
+    }
+
+    #[test]
+    fn internal_requires_auth_internal() {
+        let config = base_config(
+            r#"auth_mode = "internal""#,
+            r#"[auth]
+[auth.relay]
+url = "http://navidrome:4533"
+"#
+        );
+        let msg = config.validate_auth().unwrap_err();
+        assert!(msg.contains("[auth.internal]"), "got: {msg}");
+    }
+
+    #[test]
+    fn internal_with_auth_internal_is_valid() {
+        let config = base_config(
+            r#"auth_mode = "internal""#,
+            r#"[auth]
+[auth.relay]
+url = "http://navidrome:4533"
+[auth.internal]
+username = "fugue-internal"
+password = "svc""#,
+        );
+        assert_eq!(config.validate_auth(), Ok(()));
+    }
+
+    #[test]
+    fn unknown_auth_mode_is_rejected() {
+        let config = base_config(
+            r#"auth_mode = "magic""#,
+            r#"[auth]
+[auth.relay]
+url = "http://navidrome:4533"
+"#
+        );
+        let msg = config.validate_auth().unwrap_err();
+        assert!(msg.contains("unknown auth_mode 'magic'"), "got: {msg}");
+    }
+
+    #[test]
+    fn default_mode_is_passthrough() {
+        // No auth_mode at all: defaults to passthrough, so relay is required.
+        let config = base_config("", "[auth]\n");
+        let msg = config.validate_auth().unwrap_err();
+        assert!(msg.contains("[auth.relay]"), "got: {msg}");
     }
 }

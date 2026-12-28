@@ -4,6 +4,7 @@ use serde_json::json;
 use tracing::debug;
 
 use crate::cache::db as cache_db;
+use crate::proxy::backend::AuthSource;
 use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::state::AppState;
@@ -68,7 +69,7 @@ pub async fn search2(
     extra_params.push(("albumCount", &alc));
     extra_params.push(("songCount", &sc));
 
-    let results = fan_out(state.backends(), "search2", &extra_params).await?;
+    let results = fan_out(state.backends(), "search2", &extra_params, &AuthSource::None).await?;
     let mut merged =
         merge_search_results(results, artist_count, 0, album_count, 0, song_count);
 
@@ -170,7 +171,7 @@ pub async fn search3(
     extra_params.push(("songCount", &sc));
     extra_params.push(("songOffset", &so));
 
-    let results = fan_out(state.backends(), "search3", &extra_params).await?;
+    let results = fan_out(state.backends(), "search3", &extra_params, &AuthSource::None).await?;
     let mut merged = merge_search_results(
         results,
         artist_offset.saturating_add(artist_count).min(MAX_WINDOW),

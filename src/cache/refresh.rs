@@ -7,7 +7,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::cache::db;
 use crate::id::encode_id;
-use crate::proxy::backend::BackendClient;
+use crate::proxy::backend::{AuthSource, BackendClient};
 use crate::subsonic::models::NamespaceIds;
 
 /// Spawn the background cache refresh task.
@@ -138,7 +138,10 @@ async fn refresh_backend(
             Some(ms) => vec![("ifModifiedSince", ms.as_str())],
             None => Vec::new(),
         };
-        match backend.request_json("getIndexes", &params).await {
+        match backend
+            .request_json("getIndexes", &params, &AuthSource::Internal)
+            .await
+        {
             Ok(resp) => {
                 if let Some(new_lm) = last_modified_millis(&resp) {
                     if let Some(last_mod_ms) = last_modified {
@@ -209,7 +212,7 @@ async fn check_new_albums(
 
     // Fetch the single newest album from the backend
     let resp = backend
-        .request_json("getAlbumList2", &[("type", "newest"), ("size", "1")])
+        .request_json("getAlbumList2", &[("type", "newest"), ("size", "1")], &AuthSource::Internal)
         .await?;
 
     let newest_created = resp
@@ -265,6 +268,7 @@ async fn incremental_sync(
                     ("size", &size_str),
                     ("offset", &offset_str),
                 ],
+                &AuthSource::Internal,
             )
             .await?;
 
@@ -301,7 +305,7 @@ async fn incremental_sync(
 
             // Fetch tracks for this new album
             match backend
-                .request_json("getAlbum", &[("id", original_id)])
+                .request_json("getAlbum", &[("id", original_id)], &AuthSource::Internal)
                 .await
             {
                 Ok(resp) => {
@@ -336,7 +340,7 @@ async fn incremental_sync(
         .map_err(|e| format!("set meta: {e}"))?;
 
     // Store lastModified from getIndexes for next change detection
-    if let Ok(resp) = backend.request_json("getIndexes", &[]).await {
+    if let Ok(resp) = backend.request_json("getIndexes", &[], &AuthSource::Internal).await {
         store_last_modified(db, backend, &resp).await?;
     }
 
@@ -385,6 +389,7 @@ async fn full_sync(
                     ("size", &size_str),
                     ("offset", &offset_str),
                 ],
+                &AuthSource::Internal,
             )
             .await?;
 
@@ -448,7 +453,7 @@ async fn full_sync(
 
     for (namespaced_album_id, original_album_id) in &album_ids {
         match backend
-            .request_json("getAlbum", &[("id", original_album_id)])
+            .request_json("getAlbum", &[("id", original_album_id)], &AuthSource::Internal)
             .await
         {
             Ok(resp) => {
@@ -481,7 +486,7 @@ async fn full_sync(
         .map_err(|e| format!("set meta: {e}"))?;
 
     // Store lastModified for future change detection
-    if let Ok(resp) = backend.request_json("getIndexes", &[]).await {
+    if let Ok(resp) = backend.request_json("getIndexes", &[], &AuthSource::Internal).await {
         store_last_modified(db, backend, &resp).await?;
     }
 
@@ -498,7 +503,7 @@ async fn sync_artists(
     db: &SqlitePool,
     backend: &BackendClient,
 ) -> Result<(usize, HashSet<String>), Box<dyn std::error::Error>> {
-    let artists_resp = backend.request_json("getArtists", &[]).await?;
+    let artists_resp = backend.request_json("getArtists", &[], &AuthSource::Internal).await?;
     let mut count = 0;
     let mut seen_ids = HashSet::new();
 
@@ -594,7 +599,7 @@ async fn refresh_by_index_fingerprint(
         return full_sync(db, backend).await;
     };
     let newest = backend
-        .request_json("getAlbumList2", &[("type", "newest"), ("size", "1")])
+        .request_json("getAlbumList2", &[("type", "newest"), ("size", "1")], &AuthSource::Internal)
         .await?;
     let created = newest
         .get("albumList2")
@@ -736,12 +741,12 @@ fn epoch_now_str() -> String {
 /// Bandcamp has no `indexes.lastModified`, and this is small enough to poll.
 async fn collection_fingerprint(backend: &BackendClient) -> Result<String, String> {
     let artists = backend
-        .request_json("getArtists", &[])
+        .request_json("getArtists", &[], &AuthSource::Internal)
         .await
         .map_err(|e| e.to_string())?;
     let (artist_count, album_count) = artist_totals(&artists).unwrap_or((0, 0));
     let newest = backend
-        .request_json("getAlbumList2", &[("type", "newest"), ("size", "1")])
+        .request_json("getAlbumList2", &[("type", "newest"), ("size", "1")], &AuthSource::Internal)
         .await
         .map_err(|e| e.to_string())?;
     let created = newest

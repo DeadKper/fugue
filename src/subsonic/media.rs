@@ -8,7 +8,7 @@ use crate::cache::db as cache_db;
 use crate::dedup::resolver;
 use crate::error::FugueError;
 use crate::id::is_dedup_id;
-use crate::proxy::backend::BackendClient;
+use crate::proxy::backend::{AuthSource, BackendClient};
 use crate::proxy::router::route_to_backend;
 use crate::proxy::stream::proxy_stream;
 use crate::social::bandwidth;
@@ -44,6 +44,7 @@ async fn stream_with_fallback(
     endpoint: &str,
     extra: &[(String, String)],
     range: Option<&str>,
+    auth: &AuthSource,
 ) -> Result<Response, FugueError> {
     // Check if this is a remote track (from a friend's collaborative playlist)
     if let Some((owner_node, remote_track_id)) = collab_playlist::decode_remote_track_id(id) {
@@ -53,7 +54,7 @@ async fn stream_with_fallback(
             debug!("stream collab track (ours) track={}", remote_track_id);
             let (backend, original_id) = route_to_backend(state, &remote_track_id)?;
             let params = build_stream_params(&original_id, extra);
-            return proxy_stream(backend, endpoint, &params, range).await;
+            return proxy_stream(backend, endpoint, &params, range, auth).await;
         }
         debug!(
             "stream remote {} from node={} track={}",
@@ -109,6 +110,7 @@ async fn stream_with_fallback(
                 extra,
                 range,
                 suffix.as_deref(),
+                &AuthSource::None,
             )
             .await
             {
@@ -136,6 +138,7 @@ async fn stream_with_fallback(
             extra,
             range,
             suffix.as_deref(),
+                &AuthSource::None,
         )
         .await
         {
@@ -173,6 +176,7 @@ async fn stream_with_fallback(
                             extra,
                             range,
                             suffix.as_deref(),
+                &AuthSource::None,
                         )
                         .await
                         {
@@ -274,10 +278,11 @@ async fn proxy_stream_prefer_file(
     extra: &[(String, String)],
     range: Option<&str>,
     file_suffix: Option<&str>,
+    auth: &AuthSource,
 ) -> Result<Response, FugueError> {
     if endpoint != "stream" {
         let params = build_stream_params(original_id, extra);
-        return proxy_stream(backend, endpoint, &params, range).await;
+        return proxy_stream(backend, endpoint, &params, range, auth).await;
     }
 
     let plan = plan_stream(extra, range, file_suffix);
@@ -290,14 +295,14 @@ async fn proxy_stream_prefer_file(
         file_suffix
     );
     let params = build_stream_params(original_id, &plan.extra);
-    match proxy_stream(backend, endpoint, &params, plan.range.as_deref()).await {
+    match proxy_stream(backend, endpoint, &params, plan.range.as_deref(), auth).await {
         Ok(resp) if plan.retry_file_when_range_ignored && range_ignored(&resp) => {
             warn!(
                 "stream backend={} id={} ignored Range on a transcode; trying the original file",
                 backend.name, original_id
             );
             let file_params = build_stream_params(original_id, &plan.file_extra);
-            match proxy_stream(backend, endpoint, &file_params, plan.file_range.as_deref()).await {
+            match proxy_stream(backend, endpoint, &file_params, plan.file_range.as_deref(), auth).await {
                 Ok(file_resp) if !range_ignored(&file_resp) => Ok(file_resp),
                 Ok(_) => Ok(resp),
                 Err(err) => {
@@ -316,7 +321,7 @@ async fn proxy_stream_prefer_file(
                 backend.name, original_id, err
             );
             let file_params = build_stream_params(original_id, &plan.file_extra);
-            proxy_stream(backend, endpoint, &file_params, plan.file_range.as_deref()).await
+            proxy_stream(backend, endpoint, &file_params, plan.file_range.as_deref(), auth).await
         }
         Err(err) => Err(err),
     }
@@ -432,7 +437,7 @@ pub async fn stream(
     }
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "stream", &extra, range.as_deref()).await
+    stream_with_fallback(&state, id, "stream", &extra, range.as_deref(), &AuthSource::None).await
 }
 
 pub async fn download(
@@ -447,7 +452,7 @@ pub async fn download(
     })?;
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "download", &[], range.as_deref()).await
+    stream_with_fallback(&state, id, "download", &[], range.as_deref(), &AuthSource::None).await
 }
 
 pub async fn get_cover_art(
@@ -467,7 +472,7 @@ pub async fn get_cover_art(
     }
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "getCoverArt", &extra, range.as_deref()).await
+    stream_with_fallback(&state, id, "getCoverArt", &extra, range.as_deref(), &AuthSource::None).await
 }
 
 /// Stream a track from a friend's Fugue node via Iroh QUIC.

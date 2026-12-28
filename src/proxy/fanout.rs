@@ -3,7 +3,7 @@ use serde_json::Value;
 use tracing::{debug, error, warn};
 
 use crate::error::FugueError;
-use crate::proxy::backend::BackendClient;
+use crate::proxy::backend::{AuthSource, BackendClient};
 
 /// Fan out a request to all backends in parallel.
 /// Returns results from all successful backends (tolerates individual failures).
@@ -11,6 +11,7 @@ pub async fn fan_out(
     backends: &[BackendClient],
     endpoint: &str,
     extra_params: &[(&str, &str)],
+    auth: &AuthSource,
 ) -> Result<Vec<(usize, Value)>, FugueError> {
     debug!("fan_out endpoint={} backends={}", endpoint, backends.len());
     let futures: Vec<_> = backends
@@ -27,7 +28,7 @@ pub async fn fan_out(
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                let result = backend.request_json(&endpoint, &param_refs).await;
+                let result = backend.request_json(&endpoint, &param_refs, auth).await;
                 (backend.index, result)
             }
         })

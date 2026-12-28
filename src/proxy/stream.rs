@@ -5,7 +5,7 @@ use futures::TryStreamExt;
 use tracing::debug;
 
 use crate::error::FugueError;
-use crate::proxy::backend::BackendClient;
+use crate::proxy::backend::{AuthSource, BackendClient};
 
 /// Proxy a binary stream (audio, cover art) from a backend to the client.
 pub async fn proxy_stream(
@@ -13,13 +13,14 @@ pub async fn proxy_stream(
     endpoint: &str,
     params: &[(&str, &str)],
     range: Option<&str>,
+    auth: &AuthSource,
 ) -> Result<Response, FugueError> {
     debug!(
         "proxy_stream endpoint={} backend={}",
         endpoint, backend.name
     );
     let resp = backend
-        .request_stream_range(endpoint, params, range)
+        .request_stream_range(endpoint, params, range, auth)
         .await?;
 
     let status = resp.status();

@@ -37,8 +37,8 @@ mod dedup;
 mod health;
 mod social;
 
-use config::Config;
-use proxy::backend::BackendClient;
+use config::{BackendConfig, Config};
+use proxy::backend::{AuthMode, BackendClient};
 use state::AppState;
 
 #[derive(Parser)]
@@ -189,6 +189,11 @@ async fn main() -> anyhow::Result<()> {
 
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    if let Err(msg) = config.validate_auth() {
+        eprintln!("Invalid config in '{}': {msg}", config_path);
+        std::process::exit(1);
+    }
+
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Serve => serve(config).await?,
         Commands::Check => check(config).await?,
@@ -216,6 +221,31 @@ async fn init_db(config: &Config) -> anyhow::Result<sqlx::SqlitePool> {
     Ok(pool)
 }
 
+fn backend_auth_mode(
+    config: &Config,
+    bc: &BackendConfig,
+) -> proxy::backend::AuthMode {
+    let mode = bc.auth_mode.as_deref().unwrap_or("passthrough");
+    match mode {
+        "static" => proxy::backend::AuthMode::Static {
+            username: bc.username.clone().unwrap_or_default(),
+            password: bc.password.clone().unwrap_or_default(),
+        },
+        "internal" => {
+            let internal = config
+                .auth
+                .internal
+                .as_ref()
+                .expect("validated: internal backends require [auth.internal]");
+            proxy::backend::AuthMode::Internal {
+                username: internal.username.clone(),
+                password: internal.password.clone(),
+            }
+        }
+        _ => proxy::backend::AuthMode::Passthrough,
+    }
+}
+
 fn build_backends(config: &Config) -> Vec<BackendClient> {
     config
         .backends
@@ -226,8 +256,7 @@ fn build_backends(config: &Config) -> Vec<BackendClient> {
                 i,
                 bc.name.clone(),
                 bc.url.clone(),
-                bc.username.clone(),
-                bc.password.clone(),
+                backend_auth_mode(&config, bc),
                 bc.weight,
                 bc.quirks.as_deref(),
             )
@@ -728,8 +757,7 @@ async fn check(config: Config) -> anyhow::Result<()> {
             i,
             bc.name.clone(),
             bc.url.clone(),
-            bc.username.clone(),
-            bc.password.clone(),
+            backend_auth_mode(&config, bc),
             bc.weight,
             bc.quirks.as_deref(),
         );

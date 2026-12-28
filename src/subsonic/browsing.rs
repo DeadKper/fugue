@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use tracing::debug;
 
 use crate::cache::db as cache_db;
+use crate::proxy::backend::AuthSource;
 use crate::dedup::matcher::normalize;
 use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
@@ -55,7 +56,7 @@ pub async fn get_artists(
     }
 
     // Fall back to fan-out
-    let results = fan_out(state.backends(), "getArtists", &[]).await?;
+    let results = fan_out(state.backends(), "getArtists", &[], &AuthSource::None).await?;
     let merged = merge_artist_indexes(results);
     Ok(SubsonicResponse::ok(params.format, merged))
 }
@@ -81,7 +82,7 @@ pub async fn get_indexes(
         }
     }
 
-    let results = fan_out(state.backends(), "getIndexes", &[]).await?;
+    let results = fan_out(state.backends(), "getIndexes", &[], &AuthSource::None).await?;
     let merged = merge_artist_indexes(results);
     if let Some(artists) = merged.get("artists") {
         Ok(SubsonicResponse::ok(
@@ -116,7 +117,7 @@ pub async fn get_artist(
         // Get the primary artist response
         let (backend, original_id) = route_to_backend(&state, id)?;
         let mut resp = backend
-            .request_json("getArtist", &[("id", &original_id)])
+            .request_json("getArtist", &[("id", &original_id)], &AuthSource::None)
             .await?;
         resp.namespace_ids(backend.index);
 
@@ -128,7 +129,7 @@ pub async fn get_artist(
             }
             if let Ok((sib_backend, sib_original_id)) = route_to_backend(&state, sibling_id) {
                 if let Ok(mut sib_resp) = sib_backend
-                    .request_json("getArtist", &[("id", &sib_original_id)])
+                    .request_json("getArtist", &[("id", &sib_original_id)], &AuthSource::None)
                     .await
                 {
                     sib_resp.namespace_ids(sib_backend.index);
@@ -184,7 +185,7 @@ pub async fn get_artist(
     let (backend, original_id) = route_to_backend(&state, id)?;
     debug!("getArtist id={} -> backend={}", id, backend.name);
     let mut resp = backend
-        .request_json("getArtist", &[("id", &original_id)])
+        .request_json("getArtist", &[("id", &original_id)], &AuthSource::None)
         .await?;
     resp.namespace_ids(backend.index);
     canon::apply(&state, &mut resp).await;
@@ -205,7 +206,7 @@ pub async fn get_album(
     let (backend, original_id) = route_to_backend(&state, id)?;
     debug!("getAlbum id={} -> backend={}", id, backend.name);
     let mut resp = backend
-        .request_json("getAlbum", &[("id", &original_id)])
+        .request_json("getAlbum", &[("id", &original_id)], &AuthSource::None)
         .await?;
     resp.namespace_ids(backend.index);
     canon::apply(&state, &mut resp).await;
@@ -226,7 +227,7 @@ pub async fn get_song(
     let (backend, original_id) = route_to_backend(&state, id)?;
     debug!("getSong id={} -> backend={}", id, backend.name);
     let mut resp = backend
-        .request_json("getSong", &[("id", &original_id)])
+        .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
         .await?;
     resp.namespace_ids(backend.index);
     canon::apply(&state, &mut resp).await;
@@ -240,7 +241,7 @@ pub async fn get_genres(
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getGenres");
-    let results = fan_out(state.backends(), "getGenres", &[]).await?;
+    let results = fan_out(state.backends(), "getGenres", &[], &AuthSource::None).await?;
 
     use std::collections::HashMap;
     let mut genre_map: HashMap<String, (u64, u64)> = HashMap::new();

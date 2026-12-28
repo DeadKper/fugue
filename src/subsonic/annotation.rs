@@ -4,6 +4,7 @@ use serde_json::json;
 use tracing::debug;
 
 use crate::error::FugueError;
+use crate::proxy::backend::AuthSource;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
 use crate::subsonic::auth::AuthenticatedUser;
@@ -26,7 +27,7 @@ pub async fn star(
         match route_to_backend(&state, id) {
             Ok((backend, original_id)) => {
                 match backend
-                    .request_json("getSong", &[("id", &original_id)])
+                    .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
                     .await
                 {
                     Ok(resp) => {
@@ -164,7 +165,7 @@ async fn resolve_items(
         };
 
         match backend
-            .request_json(endpoint, &[("id", &original_id)])
+            .request_json(endpoint, &[("id", &original_id)], &AuthSource::None)
             .await
         {
             Ok(mut resp) => {
@@ -205,7 +206,11 @@ pub async fn set_rating(
         id, rating, backend.name
     );
     backend
-        .request_json("setRating", &[("id", &original_id), ("rating", &rating)])
+        .request_json(
+            "setRating",
+            &[("id", &original_id), ("rating", &rating)],
+            &AuthSource::None,
+        )
         .await?;
 
     Ok(SubsonicResponse::empty(params.format))
@@ -232,7 +237,7 @@ pub async fn scrobble(
         extra.push(("submission", s));
     }
 
-    backend.request_json("scrobble", &extra).await?;
+    backend.request_json("scrobble", &extra, &AuthSource::None).await?;
 
     // Broadcast now-playing to friends if social is enabled and this is a "now playing" scrobble
     let is_submission = params
@@ -245,7 +250,7 @@ pub async fn scrobble(
         if let Some(social) = state.social() {
             // Fetch track info for the broadcast
             if let Ok(mut song_resp) = backend
-                .request_json("getSong", &[("id", &original_id)])
+                .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
                 .await
             {
                 song_resp.namespace_ids(backend.index);

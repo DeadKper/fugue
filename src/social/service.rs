@@ -10,7 +10,7 @@ use iroh_gossip::proto::TopicId;
 use sqlx::SqlitePool;
 use tracing::{debug, error, info, warn};
 
-use crate::proxy::backend::BackendClient;
+use crate::proxy::backend::{AuthSource, BackendClient};
 use crate::social::activity;
 use crate::social::collab_playlist;
 use crate::social::crdt;
@@ -985,7 +985,7 @@ async fn stream_from_backend_for_peer(
 
     let param_refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let resp = backend
-        .request_stream(endpoint, &param_refs)
+        .request_stream(endpoint, &param_refs, &AuthSource::None)
         .await
         .map_err(|e| format!("Backend {} failed: {e}", endpoint))?;
 

@@ -4,6 +4,7 @@ use serde_json::json;
 use tracing::debug;
 
 use crate::error::FugueError;
+use crate::proxy::backend::AuthSource;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::social::collab_playlist::{self, CollabTrack, PlaylistOp};
@@ -24,7 +25,7 @@ pub async fn get_playlists(
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getPlaylists user={}", auth.username);
 
-    let remote_results = fan_out(state.backends(), "getPlaylists", &[]).await;
+    let remote_results = fan_out(state.backends(), "getPlaylists", &[], &AuthSource::None).await;
     let mut merged = match remote_results {
         Ok(results) => merge_playlists(results),
         Err(_) => json!({ "playlists": { "playlist": [] } }),
@@ -87,7 +88,7 @@ pub async fn get_playlist(
                     match route_to_backend(&state, track_id) {
                         Ok((backend, original_id)) => {
                             match backend
-                                .request_json("getSong", &[("id", &original_id)])
+                                .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
                                 .await
                             {
                                 Ok(mut song_resp) => {
@@ -116,7 +117,7 @@ pub async fn get_playlist(
     let (backend, original_id) = route_to_backend(&state, id)?;
     debug!("getPlaylist id={} -> remote backend={}", id, backend.name);
     let mut resp = backend
-        .request_json("getPlaylist", &[("id", &original_id)])
+        .request_json("getPlaylist", &[("id", &original_id)], &AuthSource::None)
         .await?;
     resp.namespace_ids(backend.index);
     canon::apply(&state, &mut resp).await;
@@ -353,7 +354,7 @@ pub async fn update_playlist(
         extra.push(("public", p));
     }
 
-    backend.request_json("updatePlaylist", &extra).await?;
+    backend.request_json("updatePlaylist", &extra, &AuthSource::None).await?;
     Ok(SubsonicResponse::empty(params.format))
 }
 
@@ -396,7 +397,7 @@ pub async fn delete_playlist(
         id, backend.name
     );
     backend
-        .request_json("deletePlaylist", &[("id", &original_id)])
+        .request_json("deletePlaylist", &[("id", &original_id)], &AuthSource::None)
         .await?;
 
     Ok(SubsonicResponse::empty(params.format))
@@ -478,7 +479,7 @@ async fn resolve_track_for_collab(state: &AppState, track_id: &str, node_id: &st
     // Try to get full metadata from the backend
     if let Ok((backend, original_id)) = route_to_backend(state, track_id) {
         if let Ok(resp) = backend
-            .request_json("getSong", &[("id", &original_id)])
+            .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
             .await
         {
             if let Some(song) = resp.get("song") {

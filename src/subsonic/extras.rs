@@ -7,6 +7,7 @@ use serde_json::json;
 use tracing::debug;
 
 use crate::error::FugueError;
+use crate::proxy::backend::AuthSource;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
@@ -40,6 +41,7 @@ pub async fn get_similar_songs(
                 .request_json(
                     "getSimilarSongs",
                     &[("id", &original_id), ("count", &count_str)],
+                    &AuthSource::None,
                 )
                 .await
             {
@@ -84,6 +86,7 @@ pub async fn get_similar_songs2(
                 .request_json(
                     "getSimilarSongs2",
                     &[("id", &original_id), ("count", &count_str)],
+                    &AuthSource::None,
                 )
                 .await
             {
@@ -124,6 +127,7 @@ pub async fn get_top_songs(
         state.backends(),
         "getTopSongs",
         &[("artist", &artist), ("count", &count_str)],
+        &AuthSource::None,
     )
     .await
     {
@@ -246,7 +250,7 @@ pub async fn report_playback(
                 crate::proxy::router::route_to_backend(&state, media_id)
             {
                 if let Ok(mut resp) = backend
-                    .request_json("getSong", &[("id", &original_id)])
+                    .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
                     .await
                 {
                     resp.namespace_ids(backend.index);
@@ -344,7 +348,11 @@ pub async fn get_lyrics(
     // Try each backend until one returns lyrics
     for backend in state.backends() {
         if let Ok(resp) = backend
-            .request_json("getLyrics", &[("artist", &artist), ("title", &title)])
+            .request_json(
+                "getLyrics",
+                &[("artist", &artist), ("title", &title)],
+                &AuthSource::None,
+            )
             .await
         {
             if resp.get("lyrics").is_some() {
@@ -370,7 +378,7 @@ pub async fn get_lyrics_by_song_id(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getLyricsBySongId", &[("id", &original_id)])
+                .request_json("getLyricsBySongId", &[("id", &original_id)], &AuthSource::None)
                 .await
             {
                 Ok(resp) => Ok(SubsonicResponse::ok(params.format, resp)),
@@ -401,7 +409,7 @@ pub async fn get_album_info(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getAlbumInfo", &[("id", &original_id)])
+                .request_json("getAlbumInfo", &[("id", &original_id)], &AuthSource::None)
                 .await
             {
                 Ok(resp) => Ok(SubsonicResponse::ok(params.format, resp)),
@@ -432,7 +440,7 @@ pub async fn get_album_info2(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getAlbumInfo2", &[("id", &original_id)])
+                .request_json("getAlbumInfo2", &[("id", &original_id)], &AuthSource::None)
                 .await
             {
                 Ok(resp) => Ok(SubsonicResponse::ok(params.format, resp)),
@@ -463,7 +471,7 @@ pub async fn get_artist_info(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getArtistInfo", &[("id", &original_id)])
+                .request_json("getArtistInfo", &[("id", &original_id)], &AuthSource::None)
                 .await
             {
                 Ok(mut resp) => {
@@ -497,7 +505,7 @@ pub async fn get_artist_info2(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getArtistInfo2", &[("id", &original_id)])
+                .request_json("getArtistInfo2", &[("id", &original_id)], &AuthSource::None)
                 .await
             {
                 Ok(mut resp) => {

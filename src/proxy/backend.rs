@@ -7,13 +7,51 @@ use tracing::{debug, error};
 use crate::error::FugueError;
 use crate::proxy::quirks::{self, BackendQuirks, PlannedCall};
 
+/// The client's Subsonic credentials as extracted per-request.
+/// Token auth arrives as u/t/s, but tokens are one-way hashes of the
+/// password — unrecoverable, so only plaintext (`p=`) credentials can be
+/// relayed. ApiKey clients cannot relay at all.
+#[derive(Debug, Clone)]
+pub enum ClientAuth {
+    /// Validated plaintext u/p credentials (from relay validation).
+    Plain { username: String, password: String },
+    /// apiKey-authenticated client: no password to relay.
+    ApiKey,
+}
+
+/// Which credentials a call should sign with.
+#[derive(Debug, Clone, Default)]
+pub enum AuthSource {
+    /// Sign with the client's relayed credentials.
+    Client(ClientAuth),
+    /// Sign with [auth.internal] service identity.
+    Internal,
+    /// No client context (legacy call sites). Passthrough backends error
+    /// loudly here; Static backends fall back to their own creds.
+    #[default]
+    None,
+}
+
+/// How a backend call is authenticated.
+#[derive(Debug, Clone)]
+pub enum AuthMode {
+    /// Sign with this backend's own credentials (bandcamp-style backends,
+    /// or a backend that keeps its own login).
+    Static { username: String, password: String },
+    /// Relay the client's own Subsonic credentials verbatim (per-request
+    /// validation happens at the relay, usually navidrome).
+    Passthrough,
+    /// Sign with the shared [auth.internal] service identity (cache
+    /// refresh, health probe, `fugue check`).
+    Internal { username: String, password: String },
+}
+
 #[derive(Clone)]
 pub struct BackendClient {
     pub index: usize,
     pub name: String,
     pub base_url: String,
-    pub username: String,
-    pub password: String,
+    pub auth_mode: AuthMode,
     pub weight: i32,
     pub quirks: BackendQuirks,
     http: Client,
@@ -24,8 +62,7 @@ impl BackendClient {
         index: usize,
         name: String,
         base_url: String,
-        username: String,
-        password: String,
+        auth_mode: AuthMode,
         weight: i32,
         quirks: Option<&str>,
     ) -> Self {
@@ -49,8 +86,7 @@ impl BackendClient {
             index,
             name,
             base_url,
-            username,
-            password,
+            auth_mode,
             weight,
             quirks,
             http,
@@ -59,11 +95,33 @@ impl BackendClient {
 
     /// Password check. Bandcamp `ping` succeeds even when the password is wrong.
     pub async fn probe_login(&self) -> Result<Value, FugueError> {
-        self.request_json(self.quirks.login_probe(), &[]).await
+        self.request_json(self.quirks.login_probe(), &[], &AuthSource::None)
+            .await
     }
 
     /// Build the full URL with auth params and extra params encoded in the query string.
-    fn build_url(&self, endpoint: &str, extra_params: &[(&str, &str)]) -> String {
+    /// `source` supplies credentials for Passthrough backends; Static and
+    /// Internal backends sign with their own identity and ignore it.
+    fn build_url(
+        &self,
+        endpoint: &str,
+        extra_params: &[(&str, &str)],
+        source: &AuthSource,
+    ) -> String {
+        let (username, password) = match &self.auth_mode {
+            AuthMode::Static { username, password } => (username, password),
+            AuthMode::Internal { username, password } => (username, password),
+            AuthMode::Passthrough => match source {
+                AuthSource::Client(ClientAuth::Plain { username, password }) => (username, password),
+                other => {
+                    error!(
+                        "backend {} is passthrough but call has no relayed client credentials (source={:?}); misconfigured caller or api-key client",
+                        self.name, other
+                    );
+                    (&"".to_string(), &"".to_string())
+                }
+            },
+        };
         let salt: String = rand::rng()
             .sample_iter(&rand::distr::Alphanumeric)
             .take(16)
@@ -71,12 +129,12 @@ impl BackendClient {
             .collect();
 
         let mut hasher = Md5::new();
-        hasher.update(self.password.as_bytes());
+        hasher.update(password.as_bytes());
         hasher.update(salt.as_bytes());
         let token = hex::encode(hasher.finalize());
 
         let mut pairs: Vec<(&str, String)> = vec![
-            ("u", self.username.clone()),
+            ("u", username.clone()),
             ("t", token),
             ("s", salt),
             ("v", "1.16.1".into()),
@@ -101,6 +159,7 @@ impl BackendClient {
         &self,
         endpoint: &str,
         extra_params: &[(&str, &str)],
+        auth: &AuthSource,
     ) -> Result<Value, FugueError> {
         let planned = quirks::plan_call(self.quirks, endpoint, extra_params);
         if let Some(local) = planned.local {
@@ -114,7 +173,7 @@ impl BackendClient {
             "request_json endpoint={} upstream={} backend={}",
             endpoint, planned.endpoint, self.name
         );
-        let body = self.send_json(&planned.endpoint, &planned.params).await?;
+        let body = self.send_json(&planned.endpoint, &planned.params, auth).await?;
         let mut inner = self.unwrap_subsonic(endpoint, body)?;
         quirks::normalize_payload(self.quirks, endpoint, &mut inner);
         Ok(quirks::reshape(planned.reshape, inner))
@@ -124,12 +183,13 @@ impl BackendClient {
         &self,
         endpoint: &str,
         params: &[(String, String)],
+        client_auth: &AuthSource,
     ) -> Result<Value, FugueError> {
         let refs: Vec<(&str, &str)> = params
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let url = self.build_url(endpoint, &refs);
+        let url = self.build_url(endpoint, &refs, client_auth);
 
         let resp = self.http.get(&url).send().await.map_err(|e| {
             error!("backend {} request failed: {}", self.name, e);
@@ -195,8 +255,9 @@ impl BackendClient {
         &self,
         endpoint: &str,
         extra_params: &[(&str, &str)],
+        auth: &AuthSource,
     ) -> Result<reqwest::Response, FugueError> {
-        self.request_stream_range(endpoint, extra_params, None)
+        self.request_stream_range(endpoint, extra_params, None, auth)
             .await
     }
 
@@ -205,11 +266,12 @@ impl BackendClient {
         endpoint: &str,
         extra_params: &[(&str, &str)],
         range: Option<&str>,
+        auth: &AuthSource,
     ) -> Result<reqwest::Response, FugueError> {
         let PlannedCall {
             endpoint: upstream, ..
         } = quirks::plan_call(self.quirks, endpoint, extra_params);
-        let url = self.build_url(&upstream, extra_params);
+        let url = self.build_url(&upstream, extra_params, auth);
         debug!(
             "request_stream endpoint={} upstream={} backend={}",
             endpoint, upstream, self.name
