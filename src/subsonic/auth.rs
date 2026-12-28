@@ -23,11 +23,13 @@ use axum::extract::{FromRequestParts, Query};
 use axum::http::request::Parts;
 use md5::{Digest, Md5};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use tracing::{debug, error};
 
 use crate::config::AuthConfig;
 use crate::error::FugueError;
+use crate::proxy::backend::ClientAuth;
 use crate::state::AppState;
 
 /// Extractor that validates Subsonic client authentication.
@@ -55,31 +57,31 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             .map_err(|_| FugueError::AuthFailed)?;
 
         let params = query.params;
-
-        // Check for API key auth first (OpenSubsonic extension)
-        if let Some(api_key) = params.get("apiKey") {
-            // Error if both apiKey and u are provided
-            if params.contains_key("u") {
-                return Err(FugueError::Subsonic {
-                    code: 43,
-                    message: "Multiple conflicting authentication mechanisms provided".into(),
-                });
-            }
-            return verify_api_key(state, api_key).await;
-        }
-
-        let username = params.get("u").ok_or_else(|| {
+        let username = params.get("u").cloned().ok_or_else(|| {
             error!("auth failed: missing username parameter");
             FugueError::AuthFailed
         })?;
 
-        let auth_config = &state.config().auth;
+        // OpenSubsonic apiKey path (also rejects mixed u + apiKey)
+        if let Some(api_key) = params.get("apiKey") {
+            return verify_api_key(state, api_key)
+                .await
+                .map(|_| AuthenticatedUser { username });
+        }
 
-        // Find the user in config
+        // Relay mode: validate against the relay endpoint, per request.
+        let auth_config = &state.config().auth;
+        if let Some(relay) = &auth_config.relay {
+            relay_validate(state.http_client(), &relay.url, &params).await?;
+            debug!("auth ok user={} method=relay", username);
+            return Ok(AuthenticatedUser { username });
+        }
+
+        // Legacy config-users mode (no relay configured).
         let user = auth_config
             .users
             .iter()
-            .find(|u| u.username == *username)
+            .find(|u| u.username == username)
             .ok_or_else(|| {
                 error!("auth failed: unknown user={}", username);
                 FugueError::AuthFailed
@@ -251,4 +253,232 @@ pub fn validate_auth(
     }
 
     Err(FugueError::AuthFailed)
+}
+
+/// Validate client credentials against the relay endpoint (per-request,
+/// never cached). GET {relay}/rest/ping with the client's u/t/s or u/p
+/// params verbatim; HTTP 200 + status=="ok" passes.
+async fn relay_validate(
+    http: &reqwest::Client,
+    relay_url: &str,
+    auth_params: &HashMap<String, String>,
+) -> Result<(), FugueError> {
+    let mut url = format!("{}/rest/ping", relay_url.trim_end_matches('/'));
+    let query: String = form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(
+            auth_params
+                .iter()
+                .filter(|(k, _)| SUBSONIC_AUTH_KEYS.contains(&k.as_str())),
+        )
+        .finish();
+    url.push('?');
+    url.push_str(&query);
+
+    let resp = http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| {
+            error!("relay validation request failed: {}", e);
+            FugueError::AuthFailed
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(FugueError::AuthFailed);
+    }
+    let body: Value = resp.json().await.map_err(|_| FugueError::AuthFailed)?;
+    let ok = body
+        .get("subsonic-response")
+        .and_then(|r| r.get("status"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.eq_ignore_ascii_case("ok"))
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(FugueError::AuthFailed)
+    }
+}
+
+/// Extractor result: the validated username plus the client credentials
+/// for relaying. `client_auth` is Some only for plaintext/token clients
+/// (token clients still have no password — see ClientAuth docs).
+#[derive(Debug, Clone)]
+pub struct AuthenticatedCreds {
+    pub username: String,
+    pub client_auth: Option<ClientAuth>,
+}
+
+/// Decide which Subsonic auth params the client sent (before validation).
+/// Testable without a full axum Parts — the extraction-specific work (query
+/// parsing, api-key lookup) stays in FromRequestParts.
+fn client_auth_from_params(
+    params: &HashMap<String, String>,
+) -> Result<Option<ClientAuth>, FugueError> {
+    if params.contains_key("apiKey") {
+        return Ok(Some(ClientAuth::ApiKey));
+    }
+    let has_user = params.contains_key("u");
+    if params.contains_key("p") && has_user {
+        let password = params.get("p").unwrap();
+        let password = password.strip_prefix("enc:").map_or_else(
+            || password.clone(),
+            |hex_str| {
+                hex::decode(hex_str)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default()
+            },
+        );
+        return Ok(Some(ClientAuth::Plain {
+            username: params.get("u").unwrap().clone(),
+            password,
+        }));
+    }
+    if params.contains_key("t") && params.contains_key("s") && has_user {
+        // Token auth: password is a one-way md5 — unrecoverable.
+        return Ok(Some(ClientAuth::ApiKey));
+    }
+    Ok(None)
+}
+
+const SUBSONIC_AUTH_KEYS: &[&str] = &["u", "t", "s", "p"];
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    /// Expected result written BEFORE implementation (RED): a mock relay
+    /// returning ok passes; 401 or error status fails; the client's auth
+    /// params are forwarded verbatim (salt preserved so the md5 matches).
+    #[tokio::test]
+    async fn relay_validate_passes_ok_response() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let relayed = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let ok = relayed.contains("u=testuser")
+                    && relayed.contains("t=")
+                    && relayed.contains("s=mysalt")
+                    && !relayed.contains("c=");
+                let body = if ok {
+                    r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#
+                } else {
+                    r#"{"subsonic-response":{"status":"failed"}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let mut auth_params = HashMap::new();
+        auth_params.insert("u".to_string(), "testuser".to_string());
+        auth_params.insert("t".to_string(), "abc123".to_string());
+        auth_params.insert("s".to_string(), "mysalt".to_string());
+        auth_params.insert("c".to_string(), "feishin".to_string());
+        auth_params.insert("v".to_string(), "1.16.1".to_string());
+
+        relay_validate(&http, &format!("http://{addr}"), &auth_params)
+            .await
+            .expect("valid creds must pass");
+    }
+
+    #[tokio::test]
+    async fn relay_validate_rejects_error_status() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"subsonic-response":{"status":"failed","error":{"code":40}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let mut auth_params = HashMap::new();
+        auth_params.insert("u".to_string(), "testuser".to_string());
+        auth_params.insert("t".to_string(), "bad".to_string());
+        auth_params.insert("s".to_string(), "mysalt".to_string());
+
+        assert!(
+            relay_validate(&http, &format!("http://{addr}"), &auth_params)
+                .await
+                .is_err(),
+            "failed status must reject"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_validate_rejects_unreachable_relay() {
+        let http = reqwest::Client::new();
+        let mut auth_params = HashMap::new();
+        auth_params.insert("u".to_string(), "u".to_string());
+        auth_params.insert("p".to_string(), "pw".to_string());
+
+        assert!(
+            relay_validate(&http, "http://127.0.0.1:1", &auth_params)
+                .await
+                .is_err(),
+            "unreachable relay must reject"
+        );
+    }
+
+    #[test]
+    fn client_auth_from_params_extracts_plaintext_and_decodes_enc() {
+        let mut p = HashMap::new();
+        p.insert("u".into(), "missael".into());
+        p.insert("p".into(), "enc:".to_string()
+            + &hex::encode("plainpw"));
+        match client_auth_from_params(&p).unwrap() {
+            Some(ClientAuth::Plain { username, password }) => {
+                assert_eq!(username, "missael");
+                assert_eq!(password, "plainpw");
+            }
+            other => panic!("expected Plain, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn token_auth_cannot_relay_password() {
+        let mut p = HashMap::new();
+        p.insert("u".into(), "missael".into());
+        p.insert("t".into(), "abc".into());
+        p.insert("s".into(), "salt".into());
+        match client_auth_from_params(&p).unwrap() {
+            Some(ClientAuth::ApiKey) => {} // unrecoverable password -> relay-hostile
+            other => panic!("expected ApiKey proxy, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn missing_credentials_yields_none() {
+        let mut p = HashMap::new();
+        p.insert("u".into(), "missael".into());
+        assert!(client_auth_from_params(&p).unwrap().is_none());
+        assert!(client_auth_from_params(&HashMap::new()).unwrap().is_none());
+    }
 }

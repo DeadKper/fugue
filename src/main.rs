@@ -38,7 +38,7 @@ mod health;
 mod social;
 
 use config::{BackendConfig, Config};
-use proxy::backend::{AuthMode, BackendClient};
+use proxy::backend::{BackendClient};
 use state::AppState;
 
 #[derive(Parser)]

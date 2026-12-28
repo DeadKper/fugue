@@ -27,6 +27,8 @@ pub struct AppStateInner {
     pub config: Config,
     pub backends: Vec<BackendClient>,
     pub db: SqlitePool,
+    /// Shared client for relay validation (per-request credential checks).
+    pub http: reqwest::Client,
     pub health: HealthRegistry,
     pub iroh: OnceLock<Endpoint>,
     pub social: OnceLock<SocialHandle>,
@@ -45,6 +47,7 @@ impl AppState {
                 config,
                 backends,
                 db,
+                http: reqwest::Client::new(),
                 health,
                 iroh: OnceLock::new(),
                 social: OnceLock::new(),
@@ -77,6 +80,10 @@ impl AppState {
 
     pub fn db(&self) -> &SqlitePool {
         &self.inner.db
+    }
+
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.inner.http
     }
 
     pub fn health(&self) -> &HealthRegistry {
