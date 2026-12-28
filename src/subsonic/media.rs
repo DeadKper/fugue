@@ -110,7 +110,7 @@ async fn stream_with_fallback(
                 extra,
                 range,
                 suffix.as_deref(),
-                &AuthSource::None,
+                auth,
             )
             .await
             {
@@ -138,7 +138,7 @@ async fn stream_with_fallback(
             extra,
             range,
             suffix.as_deref(),
-                &AuthSource::None,
+            auth,
         )
         .await
         {
@@ -176,7 +176,7 @@ async fn stream_with_fallback(
                             extra,
                             range,
                             suffix.as_deref(),
-                &AuthSource::None,
+                auth,
                         )
                         .await
                         {
@@ -412,7 +412,7 @@ async fn find_dedup_siblings(
 }
 
 pub async fn stream(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     headers: HeaderMap,
     params: SubsonicParams,
@@ -437,11 +437,11 @@ pub async fn stream(
     }
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "stream", &extra, range.as_deref(), &AuthSource::None).await
+    stream_with_fallback(&state, id, "stream", &extra, range.as_deref(), &auth.auth_source()).await
 }
 
 pub async fn download(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     headers: HeaderMap,
     params: SubsonicParams,
@@ -452,11 +452,11 @@ pub async fn download(
     })?;
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "download", &[], range.as_deref(), &AuthSource::None).await
+    stream_with_fallback(&state, id, "download", &[], range.as_deref(), &auth.auth_source()).await
 }
 
 pub async fn get_cover_art(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     headers: HeaderMap,
     params: SubsonicParams,
@@ -472,7 +472,7 @@ pub async fn get_cover_art(
     }
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "getCoverArt", &extra, range.as_deref(), &AuthSource::None).await
+    stream_with_fallback(&state, id, "getCoverArt", &extra, range.as_deref(), &auth.auth_source()).await
 }
 
 /// Stream a track from a friend's Fugue node via Iroh QUIC.

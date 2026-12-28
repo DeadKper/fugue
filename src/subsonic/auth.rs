@@ -29,14 +29,36 @@ use tracing::{debug, error};
 
 use crate::config::AuthConfig;
 use crate::error::FugueError;
-use crate::proxy::backend::ClientAuth;
+use crate::proxy::backend::{AuthSource, ClientAuth};
 use crate::state::AppState;
 
 /// Extractor that validates Subsonic client authentication.
 /// Supports: token+salt, plaintext password, and API key.
+/// Carries the client credentials for relaying to passthrough backends:
+/// plaintext clients keep their password; token/api-key clients cannot
+/// relay a password (their backend calls degrade loudly on passthrough).
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
     pub username: String,
+    pub client_auth: Option<ClientAuth>,
+}
+
+impl AuthenticatedUser {
+    /// AuthSource for backend calls: plaintext clients relay their
+    /// credentials; token/api-key clients have no recoverable password,
+    /// so calls degrade to AuthSource::None (loud error on passthrough
+    /// backends, own-creds signing on static ones).
+    pub fn auth_source(&self) -> AuthSource {
+        use crate::proxy::backend::AuthSource as AS;
+        if let Some(ClientAuth::Plain { username, password }) = &self.client_auth {
+            AS::Client(ClientAuth::Plain {
+                username: username.clone(),
+                password: password.clone(),
+            })
+        } else {
+            AS::None
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,6 +79,10 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             .map_err(|_| FugueError::AuthFailed)?;
 
         let params = query.params;
+        let client_auth = client_auth_from_params(&params).map_err(|e| {
+            error!("auth param extraction failed: {}", e);
+            FugueError::AuthFailed
+        })?;
         let username = params.get("u").cloned().ok_or_else(|| {
             error!("auth failed: missing username parameter");
             FugueError::AuthFailed
@@ -66,7 +92,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         if let Some(api_key) = params.get("apiKey") {
             return verify_api_key(state, api_key)
                 .await
-                .map(|_| AuthenticatedUser { username });
+                .map(|username| AuthenticatedUser { username, client_auth: None });
         }
 
         // Relay mode: validate against the relay endpoint, per request.
@@ -74,7 +100,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         if let Some(relay) = &auth_config.relay {
             relay_validate(state.http_client(), &relay.url, &params).await?;
             debug!("auth ok user={} method=relay", username);
-            return Ok(AuthenticatedUser { username });
+            return Ok(AuthenticatedUser { username, client_auth });
         }
 
         // Legacy config-users mode (no relay configured).
@@ -93,6 +119,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
                 debug!("auth ok user={} method=token", username);
                 return Ok(AuthenticatedUser {
                     username: username.clone(),
+                    client_auth,
                 });
             }
             error!("auth failed: bad token for user={}", username);
@@ -114,6 +141,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
                 debug!("auth ok user={} method=password", username);
                 return Ok(AuthenticatedUser {
                     username: username.clone(),
+                    client_auth,
                 });
             }
             error!("auth failed: bad password for user={}", username);
@@ -134,7 +162,7 @@ fn verify_token(password: &str, salt: &str, token: &str) -> bool {
 }
 
 /// Verify an API key against stored keys in the database.
-async fn verify_api_key(state: &AppState, api_key: &str) -> Result<AuthenticatedUser, FugueError> {
+async fn verify_api_key(state: &AppState, api_key: &str) -> Result<String, FugueError> {
     use sha2::{Digest as Sha2Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(api_key.as_bytes());
@@ -155,7 +183,7 @@ async fn verify_api_key(state: &AppState, api_key: &str) -> Result<Authenticated
                     .execute(state.db())
                     .await;
             debug!("auth ok user={} method=apiKey", username);
-            Ok(AuthenticatedUser { username })
+            Ok(username)
         }
         None => {
             error!("auth failed: invalid API key");

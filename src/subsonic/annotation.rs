@@ -4,7 +4,6 @@ use serde_json::json;
 use tracing::debug;
 
 use crate::error::FugueError;
-use crate::proxy::backend::AuthSource;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
 use crate::subsonic::auth::AuthenticatedUser;
@@ -27,7 +26,7 @@ pub async fn star(
         match route_to_backend(&state, id) {
             Ok((backend, original_id)) => {
                 match backend
-                    .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
+                    .request_json("getSong", &[("id", &original_id)], &auth.auth_source())
                     .await
                 {
                     Ok(resp) => {
@@ -106,7 +105,7 @@ pub async fn get_starred(
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getStarred user={}", auth.username);
-    let result = build_starred_response(&state, &auth.username).await?;
+    let result = build_starred_response(&state, &auth).await?;
 
     // Rename starred2 -> starred for this endpoint
     let mut out = result;
@@ -123,21 +122,22 @@ pub async fn get_starred2(
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getStarred2 user={}", auth.username);
-    let result = build_starred_response(&state, &auth.username).await?;
+    let result = build_starred_response(&state, &auth).await?;
     Ok(SubsonicResponse::ok(params.format, result))
 }
 
 async fn build_starred_response(
     state: &AppState,
-    username: &str,
+    auth: &AuthenticatedUser,
 ) -> Result<serde_json::Value, FugueError> {
+    let username = &auth.username;
     let starred_artists = favorites_db::get_starred_ids(state.db(), username, "artist").await?;
     let starred_albums = favorites_db::get_starred_ids(state.db(), username, "album").await?;
     let starred_songs = favorites_db::get_starred_ids(state.db(), username, "song").await?;
 
-    let artists = resolve_items(state, &starred_artists, "getArtist", "artist").await;
-    let albums = resolve_items(state, &starred_albums, "getAlbum", "album").await;
-    let songs = resolve_items(state, &starred_songs, "getSong", "song").await;
+    let artists = resolve_items(state, auth, &starred_artists, "getArtist", "artist").await;
+    let albums = resolve_items(state, auth, &starred_albums, "getAlbum", "album").await;
+    let songs = resolve_items(state, auth, &starred_songs, "getSong", "song").await;
 
     let mut body = json!({
         "starred2": {
@@ -153,6 +153,7 @@ async fn build_starred_response(
 /// Resolve a list of namespaced IDs to full metadata from their owning backends.
 async fn resolve_items(
     state: &AppState,
+    auth: &AuthenticatedUser,
     items: &[(String, String)],
     endpoint: &str,
     response_key: &str,
@@ -165,7 +166,7 @@ async fn resolve_items(
         };
 
         match backend
-            .request_json(endpoint, &[("id", &original_id)], &AuthSource::None)
+            .request_json(endpoint, &[("id", &original_id)], &auth.auth_source())
             .await
         {
             Ok(mut resp) => {
@@ -186,7 +187,7 @@ async fn resolve_items(
 }
 
 pub async fn set_rating(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -209,7 +210,7 @@ pub async fn set_rating(
         .request_json(
             "setRating",
             &[("id", &original_id), ("rating", &rating)],
-            &AuthSource::None,
+            &auth.auth_source(),
         )
         .await?;
 
@@ -217,7 +218,7 @@ pub async fn set_rating(
 }
 
 pub async fn scrobble(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -237,7 +238,7 @@ pub async fn scrobble(
         extra.push(("submission", s));
     }
 
-    backend.request_json("scrobble", &extra, &AuthSource::None).await?;
+    backend.request_json("scrobble", &extra, &auth.auth_source()).await?;
 
     // Broadcast now-playing to friends if social is enabled and this is a "now playing" scrobble
     let is_submission = params
@@ -250,7 +251,7 @@ pub async fn scrobble(
         if let Some(social) = state.social() {
             // Fetch track info for the broadcast
             if let Ok(mut song_resp) = backend
-                .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
+                .request_json("getSong", &[("id", &original_id)], &auth.auth_source())
                 .await
             {
                 song_resp.namespace_ids(backend.index);

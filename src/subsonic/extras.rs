@@ -7,7 +7,6 @@ use serde_json::json;
 use tracing::debug;
 
 use crate::error::FugueError;
-use crate::proxy::backend::AuthSource;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
@@ -17,7 +16,7 @@ use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
 
 pub async fn get_similar_songs(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -41,7 +40,7 @@ pub async fn get_similar_songs(
                 .request_json(
                     "getSimilarSongs",
                     &[("id", &original_id), ("count", &count_str)],
-                    &AuthSource::None,
+                    &auth.auth_source(),
                 )
                 .await
             {
@@ -63,7 +62,7 @@ pub async fn get_similar_songs(
 }
 
 pub async fn get_similar_songs2(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -86,7 +85,7 @@ pub async fn get_similar_songs2(
                 .request_json(
                     "getSimilarSongs2",
                     &[("id", &original_id), ("count", &count_str)],
-                    &AuthSource::None,
+                    &auth.auth_source(),
                 )
                 .await
             {
@@ -108,7 +107,7 @@ pub async fn get_similar_songs2(
 }
 
 pub async fn get_top_songs(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -127,7 +126,7 @@ pub async fn get_top_songs(
         state.backends(),
         "getTopSongs",
         &[("artist", &artist), ("count", &count_str)],
-        &AuthSource::None,
+        &auth.auth_source(),
     )
     .await
     {
@@ -157,7 +156,7 @@ pub async fn get_top_songs(
 }
 
 pub async fn get_now_playing(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -250,7 +249,7 @@ pub async fn report_playback(
                 crate::proxy::router::route_to_backend(&state, media_id)
             {
                 if let Ok(mut resp) = backend
-                    .request_json("getSong", &[("id", &original_id)], &AuthSource::None)
+                    .request_json("getSong", &[("id", &original_id)], &auth.auth_source())
                     .await
                 {
                     resp.namespace_ids(backend.index);
@@ -270,7 +269,7 @@ pub async fn report_playback(
 }
 
 pub async fn get_bookmarks(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getBookmarks");
@@ -281,7 +280,7 @@ pub async fn get_bookmarks(
 }
 
 pub async fn create_bookmark(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("createBookmark");
@@ -289,7 +288,7 @@ pub async fn create_bookmark(
 }
 
 pub async fn delete_bookmark(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("deleteBookmark");
@@ -297,7 +296,7 @@ pub async fn delete_bookmark(
 }
 
 pub async fn get_play_queue(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getPlayQueue");
@@ -306,7 +305,7 @@ pub async fn get_play_queue(
 }
 
 pub async fn save_play_queue(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("savePlayQueue");
@@ -314,7 +313,7 @@ pub async fn save_play_queue(
 }
 
 pub async fn get_internet_radio_stations(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getInternetRadioStations");
@@ -325,7 +324,7 @@ pub async fn get_internet_radio_stations(
 }
 
 pub async fn get_podcasts(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getPodcasts");
@@ -336,7 +335,7 @@ pub async fn get_podcasts(
 }
 
 pub async fn get_lyrics(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -351,7 +350,7 @@ pub async fn get_lyrics(
             .request_json(
                 "getLyrics",
                 &[("artist", &artist), ("title", &title)],
-                &AuthSource::None,
+                &auth.auth_source(),
             )
             .await
         {
@@ -365,7 +364,7 @@ pub async fn get_lyrics(
 }
 
 pub async fn get_lyrics_by_song_id(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -378,7 +377,7 @@ pub async fn get_lyrics_by_song_id(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getLyricsBySongId", &[("id", &original_id)], &AuthSource::None)
+                .request_json("getLyricsBySongId", &[("id", &original_id)], &auth.auth_source())
                 .await
             {
                 Ok(resp) => Ok(SubsonicResponse::ok(params.format, resp)),
@@ -396,7 +395,7 @@ pub async fn get_lyrics_by_song_id(
 }
 
 pub async fn get_album_info(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -409,7 +408,7 @@ pub async fn get_album_info(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getAlbumInfo", &[("id", &original_id)], &AuthSource::None)
+                .request_json("getAlbumInfo", &[("id", &original_id)], &auth.auth_source())
                 .await
             {
                 Ok(resp) => Ok(SubsonicResponse::ok(params.format, resp)),
@@ -427,7 +426,7 @@ pub async fn get_album_info(
 }
 
 pub async fn get_album_info2(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -440,7 +439,7 @@ pub async fn get_album_info2(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getAlbumInfo2", &[("id", &original_id)], &AuthSource::None)
+                .request_json("getAlbumInfo2", &[("id", &original_id)], &auth.auth_source())
                 .await
             {
                 Ok(resp) => Ok(SubsonicResponse::ok(params.format, resp)),
@@ -458,7 +457,7 @@ pub async fn get_album_info2(
 }
 
 pub async fn get_artist_info(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -471,7 +470,7 @@ pub async fn get_artist_info(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getArtistInfo", &[("id", &original_id)], &AuthSource::None)
+                .request_json("getArtistInfo", &[("id", &original_id)], &auth.auth_source())
                 .await
             {
                 Ok(mut resp) => {
@@ -492,7 +491,7 @@ pub async fn get_artist_info(
 }
 
 pub async fn get_artist_info2(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -505,7 +504,7 @@ pub async fn get_artist_info2(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getArtistInfo2", &[("id", &original_id)], &AuthSource::None)
+                .request_json("getArtistInfo2", &[("id", &original_id)], &auth.auth_source())
                 .await
             {
                 Ok(mut resp) => {
@@ -526,7 +525,7 @@ pub async fn get_artist_info2(
 }
 
 pub async fn get_chat_messages(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {

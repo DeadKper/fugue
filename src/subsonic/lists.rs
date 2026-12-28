@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use tracing::debug;
 
 use crate::cache::db as cache_db;
-use crate::proxy::backend::AuthSource;
 use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
@@ -44,7 +43,7 @@ pub async fn get_album_list(
     );
 
     if list_type == "starred" || list_type == "starred2" {
-        let albums = resolve_starred_albums(&state, &auth.username, size, offset).await?;
+        let albums = resolve_starred_albums(&state, &auth, size, offset).await?;
         let mut body = json!({ "albumList": { "album": albums } });
         canon::apply(&state, &mut body).await;
         return Ok(SubsonicResponse::ok(params.format, body));
@@ -52,7 +51,7 @@ pub async fn get_album_list(
 
     let extra = filter_params(&params.raw, "type", &list_type);
     let extra_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let results = fan_out(state.backends(), "getAlbumList", &extra_refs, &AuthSource::None).await?;
+    let results = fan_out(state.backends(), "getAlbumList", &extra_refs, &auth.auth_source()).await?;
     let mut merged = merge_album_lists(results, &list_type, size, offset);
 
     // Rename albumList2 to albumList for this endpoint
@@ -94,7 +93,7 @@ pub async fn get_album_list2(
     );
 
     if list_type == "starred" || list_type == "starred2" {
-        let albums = resolve_starred_albums(&state, &auth.username, size, offset).await?;
+        let albums = resolve_starred_albums(&state, &auth, size, offset).await?;
         let mut body = json!({ "albumList2": { "album": albums } });
         canon::apply(&state, &mut body).await;
         return Ok(SubsonicResponse::ok(params.format, body));
@@ -120,7 +119,7 @@ pub async fn get_album_list2(
 
     let extra = filter_params(&params.raw, "type", &list_type);
     let extra_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let results = fan_out(state.backends(), "getAlbumList2", &extra_refs, &AuthSource::None).await?;
+    let results = fan_out(state.backends(), "getAlbumList2", &extra_refs, &auth.auth_source()).await?;
     let mut merged = merge_album_lists(results, &list_type, size, offset);
     canon::apply(&state, &mut merged).await;
 
@@ -194,10 +193,11 @@ mod tests {
 /// Resolve starred albums from local favorites DB by fetching metadata from backends.
 async fn resolve_starred_albums(
     state: &AppState,
-    username: &str,
+    auth: &AuthenticatedUser,
     size: usize,
     offset: usize,
 ) -> Result<Vec<serde_json::Value>, FugueError> {
+    let username = &auth.username;
     let starred = favorites_db::get_starred_ids(state.db(), username, "album").await?;
     debug!(
         "resolve_starred_albums user={} total={} offset={} size={}",
@@ -213,7 +213,7 @@ async fn resolve_starred_albums(
             continue;
         };
         match backend
-            .request_json("getAlbum", &[("id", &original_id)], &AuthSource::None)
+            .request_json("getAlbum", &[("id", &original_id)], &auth.auth_source())
             .await
         {
             Ok(mut resp) => {
@@ -247,7 +247,7 @@ async fn any_cache_fresh(state: &AppState) -> bool {
 }
 
 pub async fn get_random_songs(
-    _auth: AuthenticatedUser,
+    auth: AuthenticatedUser,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -286,7 +286,7 @@ pub async fn get_random_songs(
     }
 
     if !live.is_empty() {
-        match fan_out(&live, "getRandomSongs", &[("size", "50")], &AuthSource::None).await {
+        match fan_out(&live, "getRandomSongs", &[("size", "50")], &auth.auth_source()).await {
             Ok(results) => {
                 let merged = merge_random_songs(results, size.max(50));
                 if let Some(live_songs) = merged
