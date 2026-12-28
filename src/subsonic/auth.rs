@@ -25,7 +25,7 @@ use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use crate::config::AuthConfig;
 use crate::error::FugueError;
@@ -313,6 +313,10 @@ async fn relay_validate(
         })?;
 
     if !resp.status().is_success() {
+        warn!(
+            "relay validation: relay answered status={} for ping",
+            resp.status()
+        );
         return Err(FugueError::AuthFailed);
     }
     let body = resp.text().await.map_err(|_| FugueError::AuthFailed)?;
@@ -322,6 +326,10 @@ async fn relay_validate(
     if ok {
         Ok(())
     } else {
+        warn!(
+            "relay validation: ping body not recognized as ok: {}",
+            &body[..body.len().min(300)]
+        );
         Err(FugueError::AuthFailed)
     }
 }
