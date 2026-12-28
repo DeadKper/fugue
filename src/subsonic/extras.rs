@@ -10,13 +10,13 @@ use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
-use crate::subsonic::auth::AuthenticatedUser;
+use crate::subsonic::session::FlexAuth;
 use crate::subsonic::models::NamespaceIds;
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
 
 pub async fn get_similar_songs(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -62,7 +62,7 @@ pub async fn get_similar_songs(
 }
 
 pub async fn get_similar_songs2(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -107,7 +107,7 @@ pub async fn get_similar_songs2(
 }
 
 pub async fn get_top_songs(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -156,7 +156,7 @@ pub async fn get_top_songs(
 }
 
 pub async fn get_now_playing(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -195,7 +195,7 @@ pub async fn get_now_playing(
 }
 
 pub async fn report_playback(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -269,7 +269,7 @@ pub async fn report_playback(
 }
 
 pub async fn get_bookmarks(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getBookmarks");
@@ -280,7 +280,7 @@ pub async fn get_bookmarks(
 }
 
 pub async fn create_bookmark(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("createBookmark");
@@ -288,7 +288,7 @@ pub async fn create_bookmark(
 }
 
 pub async fn delete_bookmark(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("deleteBookmark");
@@ -296,7 +296,7 @@ pub async fn delete_bookmark(
 }
 
 pub async fn get_play_queue(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getPlayQueue");
@@ -305,7 +305,7 @@ pub async fn get_play_queue(
 }
 
 pub async fn save_play_queue(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("savePlayQueue");
@@ -313,7 +313,7 @@ pub async fn save_play_queue(
 }
 
 pub async fn get_internet_radio_stations(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getInternetRadioStations");
@@ -324,7 +324,7 @@ pub async fn get_internet_radio_stations(
 }
 
 pub async fn get_podcasts(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getPodcasts");
@@ -335,7 +335,7 @@ pub async fn get_podcasts(
 }
 
 pub async fn get_lyrics(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -364,7 +364,7 @@ pub async fn get_lyrics(
 }
 
 pub async fn get_lyrics_by_song_id(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -395,7 +395,7 @@ pub async fn get_lyrics_by_song_id(
 }
 
 pub async fn get_album_info(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -426,7 +426,7 @@ pub async fn get_album_info(
 }
 
 pub async fn get_album_info2(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -457,7 +457,7 @@ pub async fn get_album_info2(
 }
 
 pub async fn get_artist_info(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -491,7 +491,7 @@ pub async fn get_artist_info(
 }
 
 pub async fn get_artist_info2(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -525,7 +525,7 @@ pub async fn get_artist_info2(
 }
 
 pub async fn get_chat_messages(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -557,7 +557,7 @@ pub async fn get_chat_messages(
 }
 
 pub async fn add_chat_message(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {

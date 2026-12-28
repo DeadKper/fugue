@@ -10,14 +10,14 @@ use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
-use crate::subsonic::auth::AuthenticatedUser;
+use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::models::{merge_artist_indexes, NamespaceIds};
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
 
 pub async fn get_music_folders(
-    _auth: AuthenticatedUser,
+    _auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     debug!("getMusicFolders");
@@ -35,7 +35,7 @@ pub async fn get_music_folders(
 }
 
 pub async fn get_artists(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -61,7 +61,7 @@ pub async fn get_artists(
 }
 
 pub async fn get_indexes(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -94,7 +94,7 @@ pub async fn get_indexes(
 }
 
 pub async fn get_artist(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -193,7 +193,7 @@ pub async fn get_artist(
 }
 
 pub async fn get_album(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -214,7 +214,7 @@ pub async fn get_album(
 }
 
 pub async fn get_song(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -235,7 +235,7 @@ pub async fn get_song(
 }
 
 pub async fn get_genres(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {

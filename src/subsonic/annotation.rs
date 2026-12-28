@@ -6,7 +6,7 @@ use tracing::debug;
 use crate::error::FugueError;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
-use crate::subsonic::auth::AuthenticatedUser;
+use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::favorites_db;
 use crate::subsonic::models::NamespaceIds;
@@ -14,7 +14,7 @@ use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
 
 pub async fn star(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -78,7 +78,7 @@ pub async fn star(
 }
 
 pub async fn unstar(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -100,7 +100,7 @@ pub async fn unstar(
 
 /// Build starred response by resolving metadata for each favorited item from its backend.
 pub async fn get_starred(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -117,7 +117,7 @@ pub async fn get_starred(
 }
 
 pub async fn get_starred2(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -128,7 +128,7 @@ pub async fn get_starred2(
 
 async fn build_starred_response(
     state: &AppState,
-    auth: &AuthenticatedUser,
+    auth: &FlexAuth,
 ) -> Result<serde_json::Value, FugueError> {
     let username = &auth.username;
     let starred_artists = favorites_db::get_starred_ids(state.db(), username, "artist").await?;
@@ -153,7 +153,7 @@ async fn build_starred_response(
 /// Resolve a list of namespaced IDs to full metadata from their owning backends.
 async fn resolve_items(
     state: &AppState,
-    auth: &AuthenticatedUser,
+    auth: &FlexAuth,
     items: &[(String, String)],
     endpoint: &str,
     response_key: &str,
@@ -187,7 +187,7 @@ async fn resolve_items(
 }
 
 pub async fn set_rating(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -218,7 +218,7 @@ pub async fn set_rating(
 }
 
 pub async fn scrobble(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {

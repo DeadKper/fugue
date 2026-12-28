@@ -14,7 +14,7 @@ use crate::proxy::stream::proxy_stream;
 use crate::social::bandwidth;
 use crate::social::collab_playlist;
 use crate::state::AppState;
-use crate::subsonic::auth::AuthenticatedUser;
+use crate::subsonic::session::FlexAuth;
 use crate::subsonic::params::SubsonicParams;
 
 /// Build the params vec for a stream/download/coverArt request.
@@ -412,7 +412,7 @@ async fn find_dedup_siblings(
 }
 
 pub async fn stream(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
     params: SubsonicParams,
@@ -441,7 +441,7 @@ pub async fn stream(
 }
 
 pub async fn download(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
     params: SubsonicParams,
@@ -456,7 +456,7 @@ pub async fn download(
 }
 
 pub async fn get_cover_art(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
     params: SubsonicParams,

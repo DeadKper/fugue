@@ -257,6 +257,12 @@ impl axum::extract::FromRequestParts<AppState> for FlexAuth {
     }
 }
 
+impl FlexAuth {
+    pub fn auth_source(&self) -> AuthSource {
+        self.auth_source.clone()
+    }
+}
+
 impl NavidromeAuth {
     pub fn auth_source(&self) -> AuthSource {
         AuthSource::Client(ClientAuth::Plain {

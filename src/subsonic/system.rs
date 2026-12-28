@@ -6,13 +6,12 @@ use tracing::info;
 use crate::cache;
 use crate::error::FugueError;
 use crate::state::AppState;
-use crate::subsonic::auth::AuthenticatedUser;
 use crate::subsonic::session::FlexAuth;
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
 
 pub async fn ping(
-    _auth: AuthenticatedUser,
+    _auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -33,7 +32,7 @@ pub async fn ping(
 }
 
 pub async fn get_license(
-    _auth: AuthenticatedUser,
+    _auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     Ok(SubsonicResponse::ok(
@@ -1083,7 +1082,7 @@ pub async fn admin_party_resolve_track(
 }
 
 pub async fn get_open_subsonic_extensions(
-    _auth: AuthenticatedUser,
+    _auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     Ok(SubsonicResponse::ok(
@@ -1101,7 +1100,7 @@ pub async fn get_open_subsonic_extensions(
 }
 
 pub async fn get_scan_status(
-    _auth: AuthenticatedUser,
+    _auth: FlexAuth,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
     Ok(SubsonicResponse::ok(

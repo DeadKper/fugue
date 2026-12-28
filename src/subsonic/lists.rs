@@ -9,7 +9,7 @@ use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
-use crate::subsonic::auth::AuthenticatedUser;
+use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::favorites_db;
 use crate::subsonic::models::{merge_album_lists, merge_random_songs, NamespaceIds};
@@ -17,7 +17,7 @@ use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
 
 pub async fn get_album_list(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -67,7 +67,7 @@ pub async fn get_album_list(
 }
 
 pub async fn get_album_list2(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -193,7 +193,7 @@ mod tests {
 /// Resolve starred albums from local favorites DB by fetching metadata from backends.
 async fn resolve_starred_albums(
     state: &AppState,
-    auth: &AuthenticatedUser,
+    auth: &FlexAuth,
     size: usize,
     offset: usize,
 ) -> Result<Vec<serde_json::Value>, FugueError> {
@@ -247,7 +247,7 @@ async fn any_cache_fresh(state: &AppState) -> bool {
 }
 
 pub async fn get_random_songs(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {

@@ -9,7 +9,7 @@ use crate::proxy::router::route_to_backend;
 use crate::social::collab_playlist::{self, CollabTrack, PlaylistOp};
 use crate::social::crdt::{self, CrdtOp, CrdtOpKind};
 use crate::state::AppState;
-use crate::subsonic::auth::AuthenticatedUser;
+use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::models::{merge_playlists, NamespaceIds};
 use crate::subsonic::params::SubsonicParams;
@@ -18,7 +18,7 @@ use crate::subsonic::response::SubsonicResponse;
 
 /// Merge local + remote + collaborative playlists.
 pub async fn get_playlists(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -51,7 +51,7 @@ pub async fn get_playlists(
 
 /// Get a single playlist — local, remote, or collaborative.
 pub async fn get_playlist(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -126,7 +126,7 @@ pub async fn get_playlist(
 
 /// Create a playlist. If name starts with "collab:" it creates a collaborative playlist.
 pub async fn create_playlist(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -234,7 +234,7 @@ pub async fn create_playlist(
 
 /// Update a playlist — local, remote, or collaborative.
 pub async fn update_playlist(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -359,7 +359,7 @@ pub async fn update_playlist(
 
 /// Delete a playlist — local, remote, or collaborative.
 pub async fn delete_playlist(
-    auth: AuthenticatedUser,
+    auth: FlexAuth,
     State(state): State<AppState>,
     params: SubsonicParams,
 ) -> Result<impl IntoResponse, FugueError> {
@@ -476,7 +476,7 @@ fn collect_song_ids(params: &std::collections::HashMap<String, String>) -> Vec<S
 /// Resolve a track's metadata for inclusion in a collaborative playlist.
 async fn resolve_track_for_collab(
     state: &AppState,
-    auth: &AuthenticatedUser,
+    auth: &FlexAuth,
     track_id: &str,
     node_id: &str,
 ) -> CollabTrack {
