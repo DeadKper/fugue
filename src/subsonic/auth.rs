@@ -389,7 +389,10 @@ fn client_auth_from_params(
     Ok(None)
 }
 
-const SUBSONIC_AUTH_KEYS: &[&str] = &["u", "t", "s", "p"];
+// u/t/s/p are credentials; v/c are required by backends (navidrome
+// rejects ping without v: error 10 "missing parameter"). Other client
+// params (f, format, apiKey...) stay unforwarded.
+const SUBSONIC_AUTH_KEYS: &[&str] = &["u", "t", "s", "p", "v", "c"];
 
 #[cfg(test)]
 mod relay_tests {
