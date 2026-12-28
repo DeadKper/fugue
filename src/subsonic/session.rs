@@ -240,6 +240,9 @@ impl axum::extract::FromRequestParts<AppState> for FlexAuth {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         if parts.headers.contains_key("x-nd-authorization") {
+            // Navidrome-type clients send ONLY the header — no u/t/s
+            // params — so the Subsonic-params extractor would fail on
+            // "missing username". Skip it entirely.
             let nav = NavidromeAuth::from_request_parts(parts, state).await?;
             return Ok(FlexAuth {
                 username: nav.username.clone(),
