@@ -420,7 +420,8 @@ mod relay_tests {
                 let ok = relayed.contains("u=testuser")
                     && relayed.contains("t=")
                     && relayed.contains("s=mysalt")
-                    && !relayed.contains("c=");
+                    && relayed.contains("v=1.16.1")
+                    && relayed.contains("c=feishin");
                 let body = if ok {
                     r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#
                 } else {
