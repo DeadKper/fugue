@@ -70,6 +70,58 @@ pub fn tokenize(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Sum of per-field token scores: title × 1.0, artist × artist_mult,
+/// album × album_mult. Each query token contributes its best word match per
+/// field; only the top `pair_cap_per_field` contributions per field count.
+/// Matches below `similarity_floor` don't count; sub-exact matches get the
+/// `fuzzy_mult` discount.
+pub fn text_score(
+    title: &str,
+    artist: &str,
+    album: &str,
+    query_tokens: &[String],
+    scoring: &ResolvedScoring,
+) -> f64 {
+    if query_tokens.is_empty() {
+        return 0.0;
+    }
+    field_score(title, query_tokens, scoring.title_mult, scoring)
+        + field_score(artist, query_tokens, scoring.artist_mult, scoring)
+        + field_score(album, query_tokens, scoring.album_mult, scoring)
+}
+
+fn field_score(
+    field: &str,
+    query_tokens: &[String],
+    mult: f64,
+    scoring: &ResolvedScoring,
+) -> f64 {
+    if field.is_empty() {
+        return 0.0;
+    }
+    let words = tokenize(field);
+    if words.is_empty() {
+        return 0.0;
+    }
+    let mut contributions: Vec<f64> = Vec::with_capacity(query_tokens.len());
+    for qt in query_tokens {
+        let best = words
+            .iter()
+            .map(|w| token_similarity(qt, w))
+            .fold(0.0f64, f64::max);
+        if best >= scoring.similarity_floor {
+            let raw = if best >= 1.0 { 1.0 } else { best * scoring.fuzzy_mult };
+            contributions.push(raw);
+        }
+    }
+    contributions.sort_by(|a, b| b.total_cmp(a));
+    contributions
+        .into_iter()
+        .take(scoring.pair_cap_per_field)
+        .sum::<f64>()
+        * mult
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +161,70 @@ mod tests {
         let toks = tokenize("Feel Good Inc.");
         assert_eq!(toks, vec!["feel", "good", "inc"]);
         assert_eq!(tokenize("AC/DC"), vec!["ac", "dc"]);
+    }
+
+    fn scoring() -> ResolvedScoring {
+        crate::config::ScoringConfig::default().resolve()
+    }
+
+    #[test]
+    fn three_token_exact_title_scores_3_0() {
+        let s = scoring();
+        let q = tokenize("feel good inc");
+        let score = text_score("Feel Good Inc.", "", "", &q, &s);
+        assert!((score - 3.0).abs() < 1e-9, "got {score}");
+    }
+
+    #[test]
+    fn fuzzy_title_uses_fuzzy_mult() {
+        let s = scoring();
+        let q = tokenize("clint eastwod");
+        // clint exact (1.0) + eastwod fuzzy (0.875 × 0.9) = 1.7875
+        let score = text_score("Clint Eastwood", "", "", &q, &s);
+        assert!((score - 1.7875).abs() < 1e-9, "got {score}");
+    }
+
+    #[test]
+    fn artist_field_uses_artist_mult() {
+        let s = scoring();
+        let q = tokenize("feel good inc");
+        let score = text_score("", "Feel Good Inc.", "", &q, &s);
+        assert!((score - 3.0 * 0.8).abs() < 1e-9, "got {score}");
+    }
+
+    #[test]
+    fn album_field_uses_album_mult() {
+        let s = scoring();
+        let q = tokenize("feel good inc");
+        let score = text_score("", "", "Feel Good Inc.", &q, &s);
+        assert!((score - 3.0 * 0.5).abs() < 1e-9, "got {score}");
+    }
+
+    #[test]
+    fn similarity_floor_zeroes_weak_matches() {
+        let s = scoring();
+        let q = tokenize("clint");
+        // "glint" is sim 0.8 — above floor, counts fuzzy. Use a word with sim < 0.5:
+        // "clint" vs "zzzzz" dist 5/5 → 0.0. Versus "print" 0.6 (above floor).
+        let score = text_score("print", "", "", &q, &s);
+        assert!((score - 0.6 * 0.9).abs() < 1e-9, "got {score}");
+        let score2 = text_score("zzzzz", "", "", &q, &s);
+        assert_eq!(score2, 0.0);
+    }
+
+    #[test]
+    fn pair_cap_limits_per_field() {
+        let s = scoring();
+        let q = tokenize("a b c d e f");
+        // Title has 6 exact matches; cap 3 keeps only 3.
+        let score = text_score("a b c d e f", "", "", &q, &s);
+        assert!((score - 3.0).abs() < 1e-9, "got {score}");
+    }
+
+    #[test]
+    fn empty_query_zero() {
+        let s = scoring();
+        let score = text_score("anything", "x", "y", &[], &s);
+        assert_eq!(score, 0.0);
     }
 }
