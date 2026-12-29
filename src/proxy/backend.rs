@@ -1,3 +1,4 @@
+use crate::config;
 use md5::{Digest, Md5};
 use rand::Rng;
 use reqwest::Client;
@@ -54,6 +55,8 @@ pub struct BackendClient {
     pub auth_mode: AuthMode,
     pub weight: i32,
     pub quirks: BackendQuirks,
+    /// Resolved once at startup from the config's `search_sorted_by`.
+    pub sort_expectation: config::SortExpectation,
     http: Client,
 }
 
@@ -65,6 +68,7 @@ impl BackendClient {
         auth_mode: AuthMode,
         weight: i32,
         quirks: Option<&str>,
+        sort_expectation: config::SortExpectation,
     ) -> Self {
         let base_url = base_url.trim_end_matches('/').to_string();
         let quirks = BackendQuirks::detect(&base_url, quirks);
@@ -89,6 +93,7 @@ impl BackendClient {
             auth_mode,
             weight,
             quirks,
+            sort_expectation,
             http,
         }
     }

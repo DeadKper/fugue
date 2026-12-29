@@ -270,6 +270,7 @@ fn build_backends(config: &Config) -> Vec<BackendClient> {
                 backend_auth_mode(&config, bc),
                 bc.weight,
                 bc.quirks.as_deref(),
+                bc.sort_expectation().unwrap_or(config::SortExpectation::None),
             )
         })
         .collect()
@@ -783,6 +784,7 @@ async fn check(config: Config) -> anyhow::Result<()> {
             backend_auth_mode(&config, bc),
             bc.weight,
             bc.quirks.as_deref(),
+            bc.sort_expectation().unwrap_or(config::SortExpectation::None),
         );
 
         match client.probe_login().await {

@@ -567,4 +567,305 @@ mod tests {
             "song window [1,2): deduped [one,two,three], index 1 = two; the dz two-dup collapsed into nav's two"
         );
     }
+
+    // ---- merge_search_results_ranked ----
+
+    use crate::config::SortExpectation;
+    use crate::subsonic::relevance::tokenize;
+
+    fn song_item(_backend: usize, raw_id: &str, title: &str, artist: &str) -> Value {
+        json!({
+            "id": raw_id,
+            "title": title,
+            "artist": artist,
+        })
+    }
+
+    fn scoring() -> crate::config::ResolvedScoring {
+        crate::config::ScoringConfig::default().resolve()
+    }
+
+    #[test]
+    fn ranked_rrf_dominates_text() {
+        // dz (backend 1, weight 10) has the query in position 0 with relevance
+        // sort; nav (backend 0, weight 15) has a fuzzy title match, text only.
+        let dz = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(1, "dz1", "Roki", "Mori Calliope")
+            ] }
+        });
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(0, "nav1", "Rokii", "Somebody Else")
+            ] }
+        });
+        let s = scoring();
+        let q = tokenize("roki");
+        let merged = merge_search_results_ranked(
+            vec![(1, dz, SortExpectation::Relevance), (0, nav, SortExpectation::None)],
+            &[SortExpectation::None, SortExpectation::Relevance],
+            0, 10, &[15, 10], &q, &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        assert_eq!(songs.len(), 2);
+        assert_eq!(
+            songs[0]["id"], json!(encode_id(1, "dz1")),
+            "dz's position-0 RRF term must beat nav's fuzzy text score: {:?}", songs
+        );
+    }
+
+    #[test]
+    fn ranked_text_fills_when_no_relevance() {
+        // Both backends text-only: higher text score first.
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(0, "n1", "Clint Eastwood", "Gorillaz"),
+            ] }
+        });
+        let yt = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(1, "y1", "Clint Eastwood cover by someone", "Other Band"),
+            ] }
+        });
+        let s = scoring();
+        let q = tokenize("clint eastwood gorillaz");
+        let merged = merge_search_results_ranked(
+            vec![(0, nav, SortExpectation::None), (1, yt, SortExpectation::None)],
+            &[SortExpectation::None, SortExpectation::None],
+            0, 10, &[15, 5], &q, &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        assert_eq!(
+            songs[0]["id"], json!(encode_id(0, "n1")),
+            "exact artist match beats title-only partial: {:?}", songs
+        );
+    }
+
+    #[test]
+    fn ranked_dedup_cross_backend_then_rank() {
+        // Same raw song id on both backends → single entry.
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(0, "s", "Same", "Band")
+            ] }
+        });
+        let dz = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(1, "s", "Same", "Band")
+            ] }
+        });
+        let s = scoring();
+        let q = tokenize("same");
+        let merged = merge_search_results_ranked(
+            vec![(0, nav, SortExpectation::None), (1, dz, SortExpectation::None)],
+            &[SortExpectation::None, SortExpectation::None],
+            0, 10, &[15, 10], &q, &s,
+        );
+        assert_eq!(merged["searchResult3"]["song"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ranked_ties_break_on_weight_then_toml_index() {
+        // Same score, different weights: heavier backend wins.
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(0, "n", "Echo", "A")
+            ] }
+        });
+        let dz = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(1, "d", "Echo", "B")
+            ] }
+        });
+        let s = scoring();
+        let q = tokenize("echo");
+        let merged = merge_search_results_ranked(
+            vec![(0, nav, SortExpectation::None), (1, dz, SortExpectation::None)],
+            &[SortExpectation::None, SortExpectation::None],
+            0, 10, &[5, 15], &q, &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        assert_eq!(songs[0]["id"], json!(encode_id(1, "d")), "dz weight 15 wins: {:?}", songs);
+    }
+
+    #[test]
+    fn ranked_albums_and_songs_ranked_independently() {
+        // Albums rank among albums, songs among songs — no cross-type interference.
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [
+                json!({ "id": "a1", "name": "Roki Album", "artist": "X" })
+            ], "song": [
+                song_item(0, "s1", "Unrelated", "Y")
+            ] }
+        });
+        let dz = json!({
+            "searchResult3": { "artist": [], "album": [
+                json!({ "id": "a2", "name": "Something Else", "artist": "Z" })
+            ], "song": [
+                song_item(1, "s2", "Roki", "Mori Calliope")
+            ] }
+        });
+        let s = scoring();
+        let q = tokenize("roki");
+        let merged = merge_search_results_ranked(
+            vec![(0, nav, SortExpectation::None), (1, dz, SortExpectation::None)],
+            &[SortExpectation::None, SortExpectation::None],
+            10, 10, &[15, 10], &q, &s,
+        );
+        let albums = merged["searchResult3"]["album"].as_array().unwrap();
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        assert_eq!(albums[0]["id"], json!(encode_id(0, "a1")), "roki album first");
+        assert_eq!(songs[0]["id"], json!(encode_id(1, "s2")), "roki song first");
+    }
+}
+
+/// Ranked variant of [`merge_search_results`]: per-type merge with dedup by
+/// raw id, then relevance scoring (RRF position term + text bridge) and a
+/// final sort before slicing. Artists keep the alphabetical/keep-richer
+/// path — they are browse cards, not query results.
+///
+/// `responses` carries each backend's pre-resolved
+/// [`SortExpectation`](crate::config::SortExpectation); `weights` are the
+/// configured backend weights (parallel to backend indexes 0..n).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_search_results_ranked(
+    responses: Vec<(usize, Value, crate::config::SortExpectation)>,
+    expectations: &[crate::config::SortExpectation],
+    album_count: usize,
+    song_count: usize,
+    weights: &[i32],
+    query_tokens: &[String],
+    scoring: &crate::config::ResolvedScoring,
+) -> Value {
+    use crate::config::SortExpectation;
+
+    let max_weight = weights.iter().copied().max().unwrap_or(1).max(1) as f64;
+
+    let mut all_artists = Vec::new();
+    let mut scored_albums: Vec<(f64, Value)> = Vec::new();
+    let mut scored_songs: Vec<(f64, Value)> = Vec::new();
+
+    for (backend_idx, mut resp, expectation) in responses {
+        let key = if resp.get("searchResult3").is_some() {
+            "searchResult3"
+        } else {
+            "searchResult2"
+        };
+
+        if let Some(result) = resp.get_mut(key) {
+            result.namespace_ids(backend_idx);
+
+            if let Some(artists) = result.get("artist").and_then(|a| a.as_array()) {
+                all_artists.extend(artists.clone());
+            }
+
+            let weight_norm = weights.get(backend_idx).copied().unwrap_or(1) as f64 / max_weight;
+            let rrf_scale = weight_norm / scoring.rrf_k;
+
+            for (field, out) in [("album", &mut scored_albums), ("song", &mut scored_songs)] {
+                if let Some(items) = result.get(field).and_then(|a| a.as_array()) {
+                    for (rank, item) in items.iter().enumerate() {
+                        let text = text_score_of(item, query_tokens, scoring);
+                        let final_score = match expectation {
+                            SortExpectation::Relevance => {
+                                rrf_scale / (1.0 + rank as f64) + text / scoring.text_bridge_div
+                            }
+                            SortExpectation::None => text / scoring.text_bridge_div,
+                        };
+                        out.push((final_score, item.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Dedup cross-backend duplicates by raw id, keeping the highest score
+    // (first occurrence in the stable iteration order for ties → lower
+    // backend index via arrival order... but arrival order here is per-backend
+    // loops, so collect per type then dedup by best score).
+    let dedup_best = |scored: Vec<(f64, Value)>| -> Vec<(f64, Value)> {
+        let mut best: HashMap<String, (f64, Value)> = HashMap::new();
+        for (score, item) in scored {
+            let raw_key = item
+                .get("id")
+                .and_then(|i| i.as_str())
+                .and_then(|ns| crate::id::decode_id(ns).ok().map(|(_, raw)| raw))
+                .unwrap_or_else(|| {
+                    format!(
+                        "#{}",
+                        item.get("name")
+                            .or_else(|| item.get("title"))
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("")
+                    )
+                });
+            match best.get_mut(&raw_key) {
+                Some(slot) if slot.0 >= score => {}
+                _ => {
+                    best.insert(raw_key, (score, item));
+                }
+            }
+        }
+        best.into_values().collect()
+    };
+
+    let mut albums = dedup_best(scored_albums);
+    let mut songs = dedup_best(scored_songs);
+
+    // Stable sort: score desc, then backend index asc, then arrival. Score is
+    // the primary; encode backend index in the secondary via decoded prefix.
+    let backend_of = |v: &Value| -> usize {
+        v.get("id")
+            .and_then(|i| i.as_str())
+            .and_then(|ns| crate::id::decode_id(ns).ok())
+            .map(|(idx, _)| idx)
+            .unwrap_or(usize::MAX)
+    };
+    // Tie-break: heavier backend first, then lower (earlier-configured)
+    // backend index.
+    let weight_of = |idx: usize| -> i32 { weights.get(idx).copied().unwrap_or(0) };
+    let cmp_items = |a: &Value, b: &Value| {
+        let (ia, ib) = (backend_of(a), backend_of(b));
+        weight_of(ib).cmp(&weight_of(ia)).then_with(|| ia.cmp(&ib))
+    };
+    albums.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| cmp_items(&a.1, &b.1)));
+    songs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| cmp_items(&a.1, &b.1)));
+
+    let albums: Vec<Value> = albums.into_iter().take(album_count).map(|(_, v)| v).collect();
+    let songs: Vec<Value> = songs.into_iter().take(song_count).map(|(_, v)| v).collect();
+
+    let mut seen = HashMap::new();
+    for artist in all_artists {
+        keep_richer_artist(&mut seen, artist);
+    }
+    let mut all_artists: Vec<Value> = seen.into_values().collect();
+    all_artists.sort_by(|a, b| {
+        let an = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let bn = b.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        an.to_lowercase().cmp(&bn.to_lowercase())
+    });
+
+    serde_json::json!({
+        "searchResult3": {
+            "artist": all_artists,
+            "album": albums,
+            "song": songs,
+        }
+    })
+}
+
+/// Text score for one item: title/artist/album fields, whichever exist.
+fn text_score_of(
+    item: &Value,
+    query_tokens: &[String],
+    scoring: &crate::config::ResolvedScoring,
+) -> f64 {
+    let title = item
+        .get("title")
+        .or_else(|| item.get("name"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    let artist = item.get("artist").and_then(|t| t.as_str()).unwrap_or("");
+    let album = item.get("album").and_then(|t| t.as_str()).unwrap_or("");
+    crate::subsonic::relevance::text_score(title, artist, album, query_tokens, scoring)
 }
