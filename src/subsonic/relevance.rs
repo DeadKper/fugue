@@ -122,21 +122,27 @@ pub fn text_score(
     let title_score = field_score(title, query_tokens, scoring.title_mult, scoring);
     let artist_score = field_score(artist, query_tokens, scoring.artist_mult, scoring);
     let album_score = field_score(album, query_tokens, scoring.album_mult, scoring);
-    // Self-titled albums (album ≈ title, e.g. "Feel Good Inc" on album
-    // "Feel Good Inc (slowed + reverb)") contribute no NEW evidence: zero
-    // the album's contribution so a same-named album does not double-count
-    // against the same song on a differently-named album ("Demon Days").
-    // The album is self-titled when every title token matches positionally
-    // inside the album's token list.
+    // Self-titled albums (album ≈ title, either direction) contribute no
+    // NEW evidence: zero the album's contribution so a same-named album
+    // does not double-count against the same song on a differently-named
+    // album ("Demon Days"). Symmetric: fires when the shorter token list
+    // prefix-matches the longer one from the start — title ⊆ album (song
+    // on album "feel good inc (slowed + reverb)") AND title ⊇ album (song
+    // "Feel Good Inc (feat. Ether) (Remix)" on album "Feel Good Inc (feat.
+    // Ether)") both escape the double-count.
     let self_titled = {
         let title_tokens = tokenize(title);
         let album_tokens = tokenize(album);
-        !title_tokens.is_empty()
-            && !album_tokens.is_empty()
-            && title_tokens.len() <= album_tokens.len()
-            && title_tokens
+        let (short, long) = if title_tokens.len() <= album_tokens.len() {
+            (&title_tokens[..], &album_tokens[..])
+        } else {
+            (&album_tokens[..], &title_tokens[..])
+        };
+        !short.is_empty()
+            && !long.is_empty()
+            && short
                 .iter()
-                .zip(album_tokens.iter())
+                .zip(long.iter())
                 .all(|(t, a)| token_similarity(t, a) >= scoring.similarity_floor)
     };
     let album_effective = if self_titled { 0.0 } else { album_score };
@@ -327,6 +333,36 @@ mod tests {
             &s,
         );
         assert_eq!(exact, 3.0, "positional exact triples still score 3.0");
+    }
+
+    #[test]
+    fn title_superset_album_zeroes_album_bonus() {
+        // RED for Step 3a: the phantom direction — title carries extra paren
+        // tokens while the album is the clean name ("Feel Good Inc (feat.
+        // Ether) (Remix)" on album "Feel Good Inc (feat. Ether)"). The
+        // album repeating the title is no NEW evidence either way.
+        let s = default_scoring();
+        let q = tokenize("feel good inc");
+        let score = text_score(
+            "Feel Good Inc (feat. Ether) (Remix)",
+            "",
+            "Feel Good Inc (feat. Ether)",
+            &q,
+            &s,
+        );
+        // title contributes 3.0; album must contribute 0 (clean-named album
+        // "Demon Days" scores the same as the self-named one).
+        let clean = text_score(
+            "Feel Good Inc (feat. Ether) (Remix)",
+            "",
+            "Demon Days",
+            &q,
+            &s,
+        );
+        assert_eq!(
+            score, clean,
+            "self-named album must not beat a differently-named album: {score} vs {clean}"
+        );
     }
 
     #[test]
