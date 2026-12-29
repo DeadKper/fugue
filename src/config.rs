@@ -211,6 +211,11 @@ pub struct BackendConfig {
     /// text scores only.
     #[serde(default)]
     pub search_sorted_by: Option<String>,
+    /// Additive RRF numerator boost for search ranking (default 0). Applied
+    /// to all backends regardless of `search_sorted_by` (none backends gain
+    /// a flat `boost/rrf_k` additive term). Set 0 to disable.
+    #[serde(default)]
+    pub search_boost: Option<f64>,
 }
 
 impl BackendConfig {
@@ -220,6 +225,17 @@ impl BackendConfig {
             Some("relevance") => Ok(SortExpectation::Relevance),
             Some(other) => Err(format!(
                 "backend '{}': unknown search_sorted_by = '{other}' (none|relevance)",
+                self.name
+            )),
+        }
+    }
+
+    pub fn search_boost(&self) -> Result<f64, String> {
+        match self.search_boost {
+            None => Ok(0.0),
+            Some(b) if b >= 0.0 => Ok(b),
+            Some(b) => Err(format!(
+                "backend '{}': search_boost = {b} must be >= 0",
                 self.name
             )),
         }

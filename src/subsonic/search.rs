@@ -199,6 +199,7 @@ pub async fn search3(
             })
             .collect();
         let weights: Vec<i32> = backends.iter().map(|b| b.weight).collect();
+        let boosts: Vec<f64> = backends.iter().map(|b| b.search_boost).collect();
         let tokens = tokenize(&query);
         merge_search_results_ranked(
             tagged,
@@ -207,6 +208,7 @@ pub async fn search3(
             song_offset,
             song_count,
             &weights,
+            &boosts,
             &tokens,
             &scoring,
         )

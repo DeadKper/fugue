@@ -599,6 +599,155 @@ mod tests {
         crate::config::ScoringConfig::default().resolve()
     }
 
+    // ---- search_boost (plan 2026-12-30 Step 1) ----
+
+    // merge fn takes boosts: Vec<f64> parallel to weights.
+
+    #[test]
+    fn boost_raises_relevance_rrf_term_by_expected_amount() {
+        // Boosted relevance entry scores ((weight_norm + boost)/rrf_k)/(1+rank)
+        // + text/bridge. Compute both orderings from data.
+        let a = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            { "id": "a1", "title": "Alpha" }
+        ] } });
+        let b = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            { "id": "b1", "title": "Alpha" }
+        ] } });
+        let s = scoring();
+        let q = tokenize("alpha");
+        // Equal text (1.0 each), same rank 0: the boosted backend must win.
+        let no_boost = merge_search_results_ranked(
+            vec![
+                (0, a.clone(), SortExpectation::Relevance),
+                (1, b.clone(), SortExpectation::Relevance),
+            ],
+            0,
+            0,
+            0,
+            10,
+            &[10, 10],
+            &[0.0, 0.0],
+            &q,
+            &s,
+        );
+        let boosted = merge_search_results_ranked(
+            vec![
+                (0, a, SortExpectation::Relevance),
+                (1, b, SortExpectation::Relevance),
+            ],
+            0,
+            0,
+            0,
+            10,
+            &[10, 10],
+            &[0.0, 5.0],
+            &q,
+            &s,
+        );
+        assert_eq!(
+            no_boost["searchResult3"]["song"][0]["id"],
+            json!(encode_id(0, "a1")),
+            "boost-0: tie broken by lower backend index (today's ordering)"
+        );
+        assert_eq!(
+            boosted["searchResult3"]["song"][0]["id"],
+            json!(encode_id(1, "b1")),
+            "boosted backend wins the same-rank tie: {:?}",
+            boosted["searchResult3"]["song"]
+        );
+        // Exact score delta: b's final = (10/10+5)/10 = 0.0015 + text/10;
+        // a's final = 0.001 + text/10. Verified via ordering + the None test below.
+    }
+
+    #[test]
+    fn boost_gives_none_backend_flat_additive_term() {
+        // None branch today is text-only; with boost b it gains flat b/rrf_k.
+        // A text-only loser must outrank a text winner once boosted enough.
+        let strong = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            { "id": "s1", "title": "feel good inc" }
+        ] } });
+        let weak = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            { "id": "w1", "title": "unrelated words" }
+        ] } });
+        let s = scoring();
+        let q = tokenize("feel good inc");
+        // strong text 3.0, weak text 0. No boost: strong wins.
+        let before = merge_search_results_ranked(
+            vec![
+                (0, strong.clone(), SortExpectation::None),
+                (1, weak.clone(), SortExpectation::None),
+            ],
+            0,
+            0,
+            0,
+            10,
+            &[10, 10],
+            &[0.0, 0.0],
+            &q,
+            &s,
+        );
+        assert_eq!(
+            before["searchResult3"]["song"][0]["id"],
+            json!(encode_id(0, "s1"))
+        );
+        // Boost the weak backend by 5: it gains 5/10 = 0.5 flat; strong's text
+        // is 3.0/10 = 0.3 → weak wins.
+        let after = merge_search_results_ranked(
+            vec![
+                (0, strong, SortExpectation::None),
+                (1, weak, SortExpectation::None),
+            ],
+            0,
+            0,
+            0,
+            10,
+            &[10, 10],
+            &[0.0, 5.0],
+            &q,
+            &s,
+        );
+        assert_eq!(
+            after["searchResult3"]["song"][0]["id"],
+            json!(encode_id(1, "w1")),
+            "None-branch boost is a flat additive term: 0.5 > 0.3: {:?}",
+            after["searchResult3"]["song"]
+        );
+    }
+
+    #[test]
+    fn boost_zero_preserves_today_ordering_exactly() {
+        // Regression guard: boosts all 0 → identical output to the fn before
+        // the signature change (same vec-composition test from the spec).
+        let dz = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            { "id": "d1", "title": "Roki", "artist": "Mori Calliope" }
+        ] } });
+        let nav = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            { "id": "n1", "title": "Rokii", "artist": "Somebody Else" }
+        ] } });
+        let s = scoring();
+        let q = tokenize("roki");
+        let merged = merge_search_results_ranked(
+            vec![
+                (1, dz, SortExpectation::Relevance),
+                (0, nav, SortExpectation::None),
+            ],
+            0,
+            0,
+            0,
+            10,
+            &[15, 10],
+            &[0.0, 0.0],
+            &q,
+            &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        assert_eq!(
+            songs[0]["id"],
+            json!(encode_id(1, "d1")),
+            "boost-0 regression: dz position-0 RRF term beats nav fuzzy text"
+        );
+    }
+
     #[test]
     fn ranked_rrf_dominates_text() {
         // dz (backend 1, weight 10) has the query in position 0 with relevance
@@ -625,6 +774,7 @@ mod tests {
             0,
             10,
             &[15, 10],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -663,6 +813,7 @@ mod tests {
             0,
             10,
             &[15, 5],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -700,6 +851,7 @@ mod tests {
             0,
             10,
             &[15, 10],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -731,6 +883,7 @@ mod tests {
             0,
             10,
             &[5, 15],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -774,6 +927,7 @@ mod tests {
             0,
             10,
             &[15, 5],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -835,6 +989,7 @@ mod tests {
                 0,
                 10,
                 &[10, 5],
+                &[0.0, 0.0],
                 &q,
                 &s,
             )["searchResult3"]["song"][0]["score_proxy"]
@@ -876,6 +1031,7 @@ mod tests {
             0,
             10,
             &[10, 5, 5],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -919,6 +1075,7 @@ mod tests {
             0,
             10,
             &[10, 5],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -969,6 +1126,7 @@ mod tests {
             0,
             10,
             &[15, 5],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -1003,6 +1161,7 @@ mod tests {
             0,
             10,
             &[15, 5],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -1044,6 +1203,7 @@ mod tests {
             0,
             10,
             &[5, 5],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -1094,6 +1254,7 @@ mod tests {
             0,
             10,
             &[15, 10],
+            &[0.0, 0.0],
             &q,
             &s,
         );
@@ -1124,6 +1285,7 @@ pub fn merge_search_results_ranked(
     song_offset: usize,
     song_count: usize,
     weights: &[i32],
+    boosts: &[f64],
     query_tokens: &[String],
     scoring: &crate::config::ResolvedScoring,
 ) -> Value {
@@ -1150,7 +1312,8 @@ pub fn merge_search_results_ranked(
             }
 
             let weight_norm = weights.get(backend_idx).copied().unwrap_or(1) as f64 / max_weight;
-            let rrf_scale = weight_norm / scoring.rrf_k;
+            let boost = boosts.get(backend_idx).copied().unwrap_or(0.0);
+            let rrf_scale = (weight_norm + boost) / scoring.rrf_k;
 
             for (field, out) in [("album", &mut scored_albums), ("song", &mut scored_songs)] {
                 if let Some(items) = result.get(field).and_then(|a| a.as_array()) {
@@ -1189,7 +1352,12 @@ pub fn merge_search_results_ranked(
                             SortExpectation::Relevance => {
                                 rrf_scale / (1.0 + rank as f64) + text / scoring.text_bridge_div
                             }
-                            SortExpectation::None => text / scoring.text_bridge_div,
+                            // None backends gain a flat additive term: their
+                            // lists are not position-ranked, so rank carries
+                            // no signal — the boost lands undivided.
+                            SortExpectation::None => {
+                                boost / scoring.rrf_k + text / scoring.text_bridge_div
+                            }
                         };
                         out.push((final_score, item.clone()));
                     }

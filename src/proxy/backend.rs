@@ -57,6 +57,8 @@ pub struct BackendClient {
     pub quirks: BackendQuirks,
     /// Resolved once at startup from the config's `search_sorted_by`.
     pub sort_expectation: config::SortExpectation,
+    /// Additive RRF numerator boost for search ranking (default 0).
+    pub search_boost: f64,
     http: Client,
 }
 
@@ -69,6 +71,7 @@ impl BackendClient {
         weight: i32,
         quirks: Option<&str>,
         sort_expectation: config::SortExpectation,
+        search_boost: f64,
     ) -> Self {
         let base_url = base_url.trim_end_matches('/').to_string();
         let quirks = BackendQuirks::detect(&base_url, quirks);
@@ -94,6 +97,7 @@ impl BackendClient {
             weight,
             quirks,
             sort_expectation,
+            search_boost,
             http,
         }
     }
