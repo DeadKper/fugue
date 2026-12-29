@@ -87,9 +87,26 @@ pub fn text_score(
     if query_tokens.is_empty() {
         return 0.0;
     }
-    field_score(title, query_tokens, scoring.title_mult, scoring)
-        + field_score(artist, query_tokens, scoring.artist_mult, scoring)
-        + field_score(album, query_tokens, scoring.album_mult, scoring)
+    let title_score = field_score(title, query_tokens, scoring.title_mult, scoring);
+    let artist_score = field_score(artist, query_tokens, scoring.artist_mult, scoring);
+    let album_score = field_score(album, query_tokens, scoring.album_mult, scoring);
+    // Self-titled albums (album ≈ title) contribute no NEW evidence: zero
+    // the album's contribution so "Feel Good Inc" on album "Feel Good Inc"
+    // does not double-count against the same song on album "Demon Days".
+    // Compare token SETS, not the whole title against single words.
+    let self_titled = {
+        let title_tokens = tokenize(title);
+        let album_tokens = tokenize(album);
+        !title_tokens.is_empty()
+            && !album_tokens.is_empty()
+            && title_tokens.len() == album_tokens.len()
+            && title_tokens
+                .iter()
+                .zip(album_tokens.iter())
+                .all(|(t, a)| token_similarity(t, a) >= scoring.similarity_floor)
+    };
+    let album_effective = if self_titled { 0.0 } else { album_score };
+    title_score + artist_score + album_effective
 }
 
 fn field_score(field: &str, query_tokens: &[String], mult: f64, scoring: &ResolvedScoring) -> f64 {

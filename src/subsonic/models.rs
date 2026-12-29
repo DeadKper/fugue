@@ -897,6 +897,91 @@ mod tests {
     }
 
     #[test]
+    fn cover_cap_applies_across_artists_sharing_title_anchor() {
+        // Covers by OTHER artists (no same-artist anchor) must still be capped
+        // below the best non-cover entry sharing the same folded TITLE anchor.
+        // Spec worked table: the dz cover sinks below the anchor original.
+        let yt = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            song_item(1, "orig", "Roki", "Mori Calliope")
+        ] } });
+        let dz = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            song_item(0, "cov", "Roki (Metal Cover)", "Some Other Artist")
+        ] } });
+        let s = scoring();
+        let q = tokenize("roki");
+        let merged = merge_search_results_ranked(
+            vec![
+                (0, dz, SortExpectation::Relevance),
+                (1, yt, SortExpectation::Relevance),
+            ],
+            0,
+            0,
+            0,
+            10,
+            &[10, 5],
+            &q,
+            &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        let pos = |raw: &str, backend: usize| {
+            songs
+                .iter()
+                .position(|x| x["id"] == json!(encode_id(backend, raw)))
+                .expect("item present")
+        };
+        assert!(
+            pos("cov", 0) > pos("orig", 1),
+            "cross-artist cover with same title anchor must rank below the original: {:?}",
+            songs
+        );
+    }
+
+    #[test]
+    fn album_title_double_match_does_not_overweight_duplicates() {
+        // "feel good inc. (slowed + reverb)" gets title+album 4.5 while the
+        // true original (album "Demon Days") gets only 3.0 — the album field
+        // duplicating the title must not let deep duplicates beat rank 0.
+        // Spec: RRF rank-0 term anchors the original to the top.
+        let dz = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            song_item(0, "orig", "Feel Good Inc.", "Gorillaz"),
+            song_item(0, "dup", "feel good inc.", "Somebody")
+        ] } });
+        // Give the duplicate a same-as-title album via a second backend item.
+        let dz2 = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            song_item(1, "dup2", "feel good inc.", "Another Band")
+        ] } });
+        // Cannot set album via song_item; craft directly:
+        let mut dup2 = song_item(1, "dup2", "feel good inc.", "Another Band");
+        dup2["album"] = json!("feel good inc.");
+        let mut orig = song_item(0, "orig", "Feel Good Inc.", "Gorillaz");
+        orig["album"] = json!("Demon Days");
+        let dz = json!({ "searchResult3": { "artist": [], "album": [], "song": [orig] } });
+        let dz2 = json!({ "searchResult3": { "artist": [], "album": [], "song": [dup2] } });
+        let s = scoring();
+        let q = tokenize("feel good inc");
+        let merged = merge_search_results_ranked(
+            vec![
+                (0, dz, SortExpectation::Relevance),
+                (1, dz2, SortExpectation::Relevance),
+            ],
+            0,
+            0,
+            0,
+            10,
+            &[15, 5],
+            &q,
+            &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        assert_eq!(
+            songs[0]["id"],
+            json!(encode_id(0, "orig")),
+            "rank-0 original must beat an album-titled duplicate with heavier text: {:?}",
+            songs
+        );
+    }
+
+    #[test]
     fn artist_card_inherits_best_song_score() {
         // Artist cards inherit 0.6 × best song score; a song match lifts the
         // artist card above pure-name matches.
@@ -1113,25 +1198,38 @@ pub fn merge_search_results_ranked(
     let mut songs = dedup_best(scored_songs);
 
     // Cross-backend severity guard: ANY cover-tagged entry's final score is
-    // capped below the best non-cover entry with the same folded artist key,
-    // so covers/remixes can never outrank the anchor artist's original.
+    // capped below the best non-cover entry with the same folded artist key;
+    // covers whose artist has no anchor entry fall back to the best non-cover
+    // entry with the same folded TITLE anchor (covers/remixes of a song must
+    // never outrank that song, whoever performs them).
     let cap_covers = |scored: &mut Vec<(f64, Value)>| {
-        let mut best_non_cover: HashMap<String, f64> = HashMap::new();
+        let mut best_non_cover_artist: HashMap<String, f64> = HashMap::new();
+        let mut best_non_cover_title: HashMap<String, f64> = HashMap::new();
         for (score, item) in scored.iter() {
             if is_cover_tagged(&title_of(item)) {
                 continue;
             }
-            let key = fold_str(&artist_of(item));
-            let slot = best_non_cover.entry(key).or_insert(*score);
+            let artist_key = fold_str(&artist_of(item));
+            let title_key = fold_str(&title_of(item));
+            let slot = best_non_cover_artist.entry(artist_key).or_insert(*score);
             if *score > *slot {
                 *slot = *score;
+            }
+            if !title_key.is_empty() {
+                let slot = best_non_cover_title.entry(title_key).or_insert(*score);
+                if *score > *slot {
+                    *slot = *score;
+                }
             }
         }
         for (score, item) in scored.iter_mut() {
             if !is_cover_tagged(&title_of(item)) {
                 continue;
             }
-            if let Some(anchor) = best_non_cover.get(&fold_str(&artist_of(item))) {
+            let anchor = best_non_cover_artist
+                .get(&fold_str(&artist_of(item)))
+                .or_else(|| best_non_cover_title.get(&fold_str(&title_of(item))));
+            if let Some(anchor) = anchor {
                 let cap = anchor * scoring.cover_cap_fraction;
                 if *score >= cap {
                     *score = cap;
