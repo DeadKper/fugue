@@ -897,7 +897,9 @@ mod tests {
     fn artist_card_inherits_best_song_score() {
         // Artist cards inherit 0.6 × best song score; a song match lifts the
         // artist card above pure-name matches.
-        let yt = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+        let yt = json!({ "searchResult3": { "artist": [
+            json!({ "id": encode_id(1, "a_yt"), "name": "Aaa Unmatched" })
+        ], "album": [], "song": [
             song_item(1, "s1", "Roki", "Mori Calliope")
         ] } });
         let dz = json!({ "searchResult3": { "artist": [
@@ -906,25 +908,38 @@ mod tests {
             song_item(0, "s2", "Roki", "Mori Calliope")
         ] } });
         let s = scoring();
+        // Query matches NEITHER artist's name ("zzz artist", "mori calliope"
+        // share no tokens with "roki"). The ONLY differentiator must be the
+        // inherited 0.6 × best-song score on Mori's card.
         let q = tokenize("roki");
         let merged = merge_search_results_ranked(
             vec![
-                (1, yt, SortExpectation::Relevance),
-                (0, dz, SortExpectation::Relevance),
+                (1, yt, SortExpectation::None),
+                (0, dz, SortExpectation::None),
             ],
-            &[SortExpectation::Relevance, SortExpectation::Relevance],
+            &[SortExpectation::None, SortExpectation::None],
             0,
             10,
-            &[5, 10],
+            &[5, 5],
             &q,
             &s,
         );
-        // Just requires: the artist list is non-empty and every artist carries
-        // a score ≥ 0.6 × its best song's score (checked internally).
-        assert!(!merged["searchResult3"]["artist"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        // Both cards: zero own-name text, equal weights. Without inheritance
+        // both score 0 and alphabetical order wins → Zzz first. With
+        // inheritance Mori = 0.6 × best song score > 0 → Mori first.
+        let artists = merged["searchResult3"]["artist"].as_array().unwrap();
+        assert_eq!(
+            artists[0]["name"],
+            json!("Mori Calliope"),
+            "inherited song score must beat alphabetical: {:?}",
+            artists
+        );
+        assert_eq!(
+            artists.len(),
+            2,
+            "two distinct artists survive: {:?}",
+            artists
+        );
     }
 
     #[test]
@@ -1145,6 +1160,7 @@ pub fn merge_search_results_ranked(
         .take(album_count)
         .map(|(_, v)| v)
         .collect();
+    let best_song_by_artist = songs_by_artist_score(&songs);
     let songs: Vec<Value> = songs.into_iter().take(song_count).map(|(_, v)| v).collect();
 
     let mut seen = HashMap::new();
@@ -1153,9 +1169,30 @@ pub fn merge_search_results_ranked(
     }
     let mut all_artists: Vec<Value> = seen.into_values().collect();
     all_artists.sort_by(|a, b| {
-        let an = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        let bn = b.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        an.to_lowercase().cmp(&bn.to_lowercase())
+        let artist_score = |v: &Value| -> f64 {
+            let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let own = crate::subsonic::relevance::text_score(name, "", "", query_tokens, scoring)
+                / scoring.text_bridge_div;
+            let inherited = best_song_by_artist
+                .get(&artist_key(name))
+                .copied()
+                .unwrap_or(0.0)
+                * scoring.artist_card_inherit;
+            own + inherited
+        };
+        let (sa, sb) = (artist_score(a), artist_score(b));
+        sb.total_cmp(&sa).then_with(|| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(
+                    &b.get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("")
+                        .to_lowercase(),
+                )
+        })
     });
 
     serde_json::json!({
@@ -1165,6 +1202,20 @@ pub fn merge_search_results_ranked(
             "song": songs,
         }
     })
+}
+
+/// Best song score per folded artist key, from the already-deduped and
+/// score-sorted song list (first hit per key is the best score).
+fn songs_by_artist_score(songs: &[(f64, Value)]) -> HashMap<String, f64> {
+    let mut best: HashMap<String, f64> = HashMap::new();
+    for (score, item) in songs {
+        let artist = item.get("artist").and_then(|t| t.as_str()).unwrap_or("");
+        if artist.is_empty() {
+            continue;
+        }
+        best.entry(artist_key(artist)).or_insert(*score);
+    }
+    best
 }
 
 fn title_of(item: &Value) -> String {
