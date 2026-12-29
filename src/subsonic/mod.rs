@@ -57,6 +57,7 @@ pub mod models;
 pub mod params;
 pub mod playlist_db;
 pub mod playlists;
+pub mod relevance;
 pub mod response;
 pub mod session;
 pub mod search;
