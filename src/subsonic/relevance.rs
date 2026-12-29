@@ -90,16 +90,18 @@ pub fn text_score(
     let title_score = field_score(title, query_tokens, scoring.title_mult, scoring);
     let artist_score = field_score(artist, query_tokens, scoring.artist_mult, scoring);
     let album_score = field_score(album, query_tokens, scoring.album_mult, scoring);
-    // Self-titled albums (album ≈ title) contribute no NEW evidence: zero
-    // the album's contribution so "Feel Good Inc" on album "Feel Good Inc"
-    // does not double-count against the same song on album "Demon Days".
-    // Compare token SETS, not the whole title against single words.
+    // Self-titled albums (album ≈ title, e.g. "Feel Good Inc" on album
+    // "Feel Good Inc (slowed + reverb)") contribute no NEW evidence: zero
+    // the album's contribution so a same-named album does not double-count
+    // against the same song on a differently-named album ("Demon Days").
+    // The album is self-titled when every title token matches positionally
+    // inside the album's token list.
     let self_titled = {
         let title_tokens = tokenize(title);
         let album_tokens = tokenize(album);
         !title_tokens.is_empty()
             && !album_tokens.is_empty()
-            && title_tokens.len() == album_tokens.len()
+            && title_tokens.len() <= album_tokens.len()
             && title_tokens
                 .iter()
                 .zip(album_tokens.iter())

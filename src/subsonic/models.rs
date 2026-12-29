@@ -982,6 +982,40 @@ mod tests {
     }
 
     #[test]
+    fn self_titled_album_variant_zeroes_album_bonus() {
+        // "Feel Good Inc" on album "feel good inc. (slowed + reverb)" must
+        // not bank the album bonus; the original on "Demon Days" wins rank 0.
+        let mut orig = song_item(0, "orig", "Feel Good Inc.", "Gorillaz");
+        orig["album"] = json!("Demon Days");
+        let mut dup = song_item(1, "dup", "Feel Good Inc.", "Franklaay");
+        dup["album"] = json!("feel good inc. (slowed + reverb)");
+        let dz = json!({ "searchResult3": { "artist": [], "album": [], "song": [orig] } });
+        let dz2 = json!({ "searchResult3": { "artist": [], "album": [], "song": [dup] } });
+        let s = scoring();
+        let q = tokenize("feel good inc");
+        let merged = merge_search_results_ranked(
+            vec![
+                (0, dz, SortExpectation::Relevance),
+                (1, dz2, SortExpectation::Relevance),
+            ],
+            0,
+            0,
+            0,
+            10,
+            &[15, 5],
+            &q,
+            &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        assert_eq!(
+            songs[0]["id"],
+            json!(encode_id(0, "orig")),
+            "self-titled album variant must not outrank the original: {:?}",
+            songs
+        );
+    }
+
+    #[test]
     fn artist_card_inherits_best_song_score() {
         // Artist cards inherit 0.6 × best song score; a song match lifts the
         // artist card above pure-name matches.
