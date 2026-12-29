@@ -620,7 +620,8 @@ mod tests {
                 (1, dz, SortExpectation::Relevance),
                 (0, nav, SortExpectation::None),
             ],
-            &[SortExpectation::None, SortExpectation::Relevance],
+            0,
+            0,
             0,
             10,
             &[15, 10],
@@ -657,7 +658,8 @@ mod tests {
                 (0, nav, SortExpectation::None),
                 (1, yt, SortExpectation::None),
             ],
-            &[SortExpectation::None, SortExpectation::None],
+            0,
+            0,
             0,
             10,
             &[15, 5],
@@ -693,7 +695,8 @@ mod tests {
                 (0, nav, SortExpectation::None),
                 (1, dz, SortExpectation::None),
             ],
-            &[SortExpectation::None, SortExpectation::None],
+            0,
+            0,
             0,
             10,
             &[15, 10],
@@ -723,7 +726,8 @@ mod tests {
                 (0, nav, SortExpectation::None),
                 (1, dz, SortExpectation::None),
             ],
-            &[SortExpectation::None, SortExpectation::None],
+            0,
+            0,
             0,
             10,
             &[5, 15],
@@ -765,7 +769,8 @@ mod tests {
                 (1, yt, SortExpectation::Relevance),
                 (0, nav, SortExpectation::None),
             ],
-            &[SortExpectation::None, SortExpectation::Relevance],
+            0,
+            0,
             0,
             10,
             &[15, 5],
@@ -825,7 +830,8 @@ mod tests {
                     (0, dz, SortExpectation::Relevance),
                     (1, yt, SortExpectation::Relevance),
                 ],
-                &[SortExpectation::Relevance, SortExpectation::Relevance],
+                0,
+                0,
                 0,
                 10,
                 &[10, 5],
@@ -865,11 +871,8 @@ mod tests {
                 (1, yt, SortExpectation::Relevance),
                 (1, decoy, SortExpectation::Relevance),
             ],
-            &[
-                SortExpectation::Relevance,
-                SortExpectation::Relevance,
-                SortExpectation::Relevance,
-            ],
+            0,
+            0,
             0,
             10,
             &[10, 5, 5],
@@ -917,7 +920,8 @@ mod tests {
                 (1, yt, SortExpectation::None),
                 (0, dz, SortExpectation::None),
             ],
-            &[SortExpectation::None, SortExpectation::None],
+            0,
+            0,
             0,
             10,
             &[5, 5],
@@ -966,8 +970,9 @@ mod tests {
                 (0, nav, SortExpectation::None),
                 (1, dz, SortExpectation::None),
             ],
-            &[SortExpectation::None, SortExpectation::None],
+            0,
             10,
+            0,
             10,
             &[15, 10],
             &q,
@@ -995,8 +1000,9 @@ mod tests {
 #[allow(clippy::too_many_arguments)]
 pub fn merge_search_results_ranked(
     responses: Vec<(usize, Value, crate::config::SortExpectation)>,
-    expectations: &[crate::config::SortExpectation],
+    album_offset: usize,
     album_count: usize,
+    song_offset: usize,
     song_count: usize,
     weights: &[i32],
     query_tokens: &[String],
@@ -1155,13 +1161,21 @@ pub fn merge_search_results_ranked(
     albums.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| cmp_items(&a.1, &b.1)));
     songs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| cmp_items(&a.1, &b.1)));
 
+    // Slice [offset, offset+count) over the ranked prefix (pagination, per
+    // spec: ranked over the full merged prefix, then sliced for the client).
     let albums: Vec<Value> = albums
         .into_iter()
+        .skip(album_offset)
         .take(album_count)
         .map(|(_, v)| v)
         .collect();
     let best_song_by_artist = songs_by_artist_score(&songs);
-    let songs: Vec<Value> = songs.into_iter().take(song_count).map(|(_, v)| v).collect();
+    let songs: Vec<Value> = songs
+        .into_iter()
+        .skip(song_offset)
+        .take(song_count)
+        .map(|(_, v)| v)
+        .collect();
 
     let mut seen = HashMap::new();
     for artist in all_artists {

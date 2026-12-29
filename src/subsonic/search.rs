@@ -1,6 +1,6 @@
 use axum::extract::State;
 use axum::response::IntoResponse;
-use serde_json::json;
+use serde_json::{json, Value};
 use tracing::debug;
 
 use crate::cache::db as cache_db;
@@ -8,8 +8,9 @@ use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::state::AppState;
 use crate::subsonic::canon;
-use crate::subsonic::models::merge_search_results;
+use crate::subsonic::models::{merge_search_results, merge_search_results_ranked};
 use crate::subsonic::params::SubsonicParams;
+use crate::subsonic::relevance::tokenize;
 use crate::subsonic::response::SubsonicResponse;
 use crate::subsonic::session::FlexAuth;
 
@@ -175,21 +176,50 @@ pub async fn search3(
     extra_params.push(("songCount", &sc));
     extra_params.push(("songOffset", &so));
 
-    let results = fan_out(
-        state.backends(),
-        "search3",
-        &extra_params,
-        &auth.auth_source(),
-    )
-    .await?;
-    let mut merged = merge_search_results(
-        results,
-        artist_offset.saturating_add(artist_count).min(MAX_WINDOW),
-        album_offset,
-        album_count,
-        song_offset,
-        song_count,
-    );
+    let backends = state.backends();
+    let results = fan_out(backends, "search3", &extra_params, &auth.auth_source()).await?;
+
+    // Ranked path: when any backend declares relevance-sorted search
+    // results, fuse provider position (RRF) with text matching. Ranked
+    // searches always bypass search_cached (drift between pages accepted).
+    let scoring = state.config().scoring.resolve();
+    let ranked = backends
+        .iter()
+        .any(|b| b.sort_expectation == crate::config::SortExpectation::Relevance);
+    let mut merged = if ranked {
+        let tagged: Vec<(usize, Value, crate::config::SortExpectation)> = results
+            .into_iter()
+            .map(|(idx, resp)| {
+                let exp = backends
+                    .iter()
+                    .find(|b| b.index == idx)
+                    .map(|b| b.sort_expectation)
+                    .unwrap_or(crate::config::SortExpectation::None);
+                (idx, resp, exp)
+            })
+            .collect();
+        let weights: Vec<i32> = backends.iter().map(|b| b.weight).collect();
+        let tokens = tokenize(&query);
+        merge_search_results_ranked(
+            tagged,
+            album_offset,
+            album_offset.saturating_add(album_count),
+            song_offset,
+            song_offset.saturating_add(song_count),
+            &weights,
+            &tokens,
+            &scoring,
+        )
+    } else {
+        merge_search_results(
+            results,
+            artist_offset.saturating_add(artist_count).min(MAX_WINDOW),
+            album_offset,
+            album_count,
+            song_offset,
+            song_count,
+        )
+    };
     canon::apply(&state, &mut merged).await;
 
     Ok(SubsonicResponse::ok(params.format, merged))
