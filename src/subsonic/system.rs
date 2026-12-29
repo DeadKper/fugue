@@ -6,9 +6,9 @@ use tracing::info;
 use crate::cache;
 use crate::error::FugueError;
 use crate::state::AppState;
-use crate::subsonic::session::FlexAuth;
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
+use crate::subsonic::session::FlexAuth;
 
 pub async fn ping(
     _auth: FlexAuth,

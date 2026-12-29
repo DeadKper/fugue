@@ -117,7 +117,9 @@ impl BackendClient {
             AuthMode::Static { username, password } => (username, password),
             AuthMode::Internal { username, password } => (username, password),
             AuthMode::Passthrough => match source {
-                AuthSource::Client(ClientAuth::Plain { username, password }) => (username, password),
+                AuthSource::Client(ClientAuth::Plain { username, password }) => {
+                    (username, password)
+                }
                 other => {
                     error!(
                         "backend {} is passthrough but call has no relayed client credentials (source={:?}); misconfigured caller or api-key client",
@@ -178,7 +180,9 @@ impl BackendClient {
             "request_json endpoint={} upstream={} backend={}",
             endpoint, planned.endpoint, self.name
         );
-        let body = self.send_json(&planned.endpoint, &planned.params, auth).await?;
+        let body = self
+            .send_json(&planned.endpoint, &planned.params, auth)
+            .await?;
         let mut inner = self.unwrap_subsonic(endpoint, body)?;
         quirks::normalize_payload(self.quirks, endpoint, &mut inner);
         Ok(quirks::reshape(planned.reshape, inner))

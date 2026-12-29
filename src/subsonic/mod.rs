@@ -59,8 +59,8 @@ pub mod playlist_db;
 pub mod playlists;
 pub mod relevance;
 pub mod response;
-pub mod session;
 pub mod search;
+pub mod session;
 pub mod system;
 
 /// Register both `/rest/X` and `/rest/X.view` for each endpoint.

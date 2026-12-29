@@ -14,8 +14,8 @@ use crate::proxy::stream::proxy_stream;
 use crate::social::bandwidth;
 use crate::social::collab_playlist;
 use crate::state::AppState;
-use crate::subsonic::session::FlexAuth;
 use crate::subsonic::params::SubsonicParams;
+use crate::subsonic::session::FlexAuth;
 
 /// Build the params vec for a stream/download/coverArt request.
 fn build_stream_params<'a>(
@@ -176,7 +176,7 @@ async fn stream_with_fallback(
                             extra,
                             range,
                             suffix.as_deref(),
-                auth,
+                            auth,
                         )
                         .await
                         {
@@ -302,7 +302,15 @@ async fn proxy_stream_prefer_file(
                 backend.name, original_id
             );
             let file_params = build_stream_params(original_id, &plan.file_extra);
-            match proxy_stream(backend, endpoint, &file_params, plan.file_range.as_deref(), auth).await {
+            match proxy_stream(
+                backend,
+                endpoint,
+                &file_params,
+                plan.file_range.as_deref(),
+                auth,
+            )
+            .await
+            {
                 Ok(file_resp) if !range_ignored(&file_resp) => Ok(file_resp),
                 Ok(_) => Ok(resp),
                 Err(err) => {
@@ -321,7 +329,14 @@ async fn proxy_stream_prefer_file(
                 backend.name, original_id, err
             );
             let file_params = build_stream_params(original_id, &plan.file_extra);
-            proxy_stream(backend, endpoint, &file_params, plan.file_range.as_deref(), auth).await
+            proxy_stream(
+                backend,
+                endpoint,
+                &file_params,
+                plan.file_range.as_deref(),
+                auth,
+            )
+            .await
         }
         Err(err) => Err(err),
     }
@@ -437,7 +452,15 @@ pub async fn stream(
     }
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "stream", &extra, range.as_deref(), &auth.auth_source()).await
+    stream_with_fallback(
+        &state,
+        id,
+        "stream",
+        &extra,
+        range.as_deref(),
+        &auth.auth_source(),
+    )
+    .await
 }
 
 pub async fn download(
@@ -452,7 +475,15 @@ pub async fn download(
     })?;
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "download", &[], range.as_deref(), &auth.auth_source()).await
+    stream_with_fallback(
+        &state,
+        id,
+        "download",
+        &[],
+        range.as_deref(),
+        &auth.auth_source(),
+    )
+    .await
 }
 
 pub async fn get_cover_art(
@@ -472,7 +503,15 @@ pub async fn get_cover_art(
     }
 
     let range = range_header(&headers);
-    stream_with_fallback(&state, id, "getCoverArt", &extra, range.as_deref(), &auth.auth_source()).await
+    stream_with_fallback(
+        &state,
+        id,
+        "getCoverArt",
+        &extra,
+        range.as_deref(),
+        &auth.auth_source(),
+    )
+    .await
 }
 
 /// Stream a track from a friend's Fugue node via Iroh QUIC.

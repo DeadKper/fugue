@@ -38,7 +38,7 @@ mod health;
 mod social;
 
 use config::{BackendConfig, Config};
-use proxy::backend::{BackendClient};
+use proxy::backend::BackendClient;
 use state::AppState;
 
 #[derive(Parser)]
@@ -232,10 +232,7 @@ async fn init_db(config: &Config) -> anyhow::Result<sqlx::SqlitePool> {
     Ok(pool)
 }
 
-fn backend_auth_mode(
-    config: &Config,
-    bc: &BackendConfig,
-) -> proxy::backend::AuthMode {
+fn backend_auth_mode(config: &Config, bc: &BackendConfig) -> proxy::backend::AuthMode {
     let mode = bc.auth_mode.as_deref().unwrap_or("passthrough");
     match mode {
         "static" => proxy::backend::AuthMode::Static {
@@ -270,7 +267,8 @@ fn build_backends(config: &Config) -> Vec<BackendClient> {
                 backend_auth_mode(&config, bc),
                 bc.weight,
                 bc.quirks.as_deref(),
-                bc.sort_expectation().unwrap_or(config::SortExpectation::None),
+                bc.sort_expectation()
+                    .unwrap_or(config::SortExpectation::None),
             )
         })
         .collect()
@@ -784,7 +782,8 @@ async fn check(config: Config) -> anyhow::Result<()> {
             backend_auth_mode(&config, bc),
             bc.weight,
             bc.quirks.as_deref(),
-            bc.sort_expectation().unwrap_or(config::SortExpectation::None),
+            bc.sort_expectation()
+                .unwrap_or(config::SortExpectation::None),
         );
 
         match client.probe_login().await {

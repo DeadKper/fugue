@@ -7,25 +7,21 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use md5::{Digest, Md5};
 use axum::extract::State;
 use axum::Json;
+use md5::{Digest, Md5};
 use serde_json::{json, Value};
 
 use crate::error::FugueError;
-use crate::subsonic::auth::AuthenticatedUser;
 use crate::proxy::backend::{AuthSource, ClientAuth};
 use crate::state::{AppState, SessionEntry};
+use crate::subsonic::auth::AuthenticatedUser;
 
 pub const SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Create a session after validating credentials via relay ping with `p=`.
 /// Returns the navidrome-shaped login response.
-pub async fn login(
-    state: &AppState,
-    username: &str,
-    password: &str,
-) -> Result<Value, FugueError> {
+pub async fn login(state: &AppState, username: &str, password: &str) -> Result<Value, FugueError> {
     let relay_url = state
         .config()
         .auth
@@ -74,7 +70,9 @@ pub async fn login(
     let mut token_bytes = [0u8; 16];
     rand::Rng::fill(&mut rand::thread_rng(), &mut token_bytes);
     let token = hex::encode(token_bytes) + &hex::encode(md5_token_suffix());
-    let salt: String = (0..3).map(|_| format!("{:x}", rand::random::<u8>() & 0xf)).collect();
+    let salt: String = (0..3)
+        .map(|_| format!("{:x}", rand::random::<u8>() & 0xf))
+        .collect();
     let mut hasher = Md5::new();
     hasher.update(format!("{}{}", password, salt));
     let subsonic_token = hex::encode(hasher.finalize());
@@ -255,7 +253,6 @@ impl axum::extract::FromRequestParts<AppState> for NavidromeAuth {
     }
 }
 
-
 /// Auth for /rest/ endpoints that may authenticate EITHER via Subsonic
 /// params (u/t/s, relayed) OR via the Navidrome session header. Feishin
 /// with server-type=Navidrome sends only x-nd-authorization.
@@ -282,7 +279,11 @@ impl axum::extract::FromRequestParts<AppState> for FlexAuth {
                 auth_source: nav.auth_source(),
             });
         }
-        let sub = <AuthenticatedUser as axum::extract::FromRequestParts<AppState>>::from_request_parts(parts, state).await?;
+        let sub =
+            <AuthenticatedUser as axum::extract::FromRequestParts<AppState>>::from_request_parts(
+                parts, state,
+            )
+            .await?;
         Ok(FlexAuth {
             auth_source: sub.auth_source(),
             username: sub.username,

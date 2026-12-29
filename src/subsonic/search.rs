@@ -7,11 +7,11 @@ use crate::cache::db as cache_db;
 use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::state::AppState;
-use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::models::merge_search_results;
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
+use crate::subsonic::session::FlexAuth;
 
 pub async fn search2(
     auth: FlexAuth,
@@ -68,9 +68,14 @@ pub async fn search2(
     extra_params.push(("albumCount", &alc));
     extra_params.push(("songCount", &sc));
 
-    let results = fan_out(state.backends(), "search2", &extra_params, &auth.auth_source()).await?;
-    let mut merged =
-        merge_search_results(results, artist_count, 0, album_count, 0, song_count);
+    let results = fan_out(
+        state.backends(),
+        "search2",
+        &extra_params,
+        &auth.auth_source(),
+    )
+    .await?;
+    let mut merged = merge_search_results(results, artist_count, 0, album_count, 0, song_count);
 
     if let Some(sr3) = merged
         .as_object_mut()
@@ -170,7 +175,13 @@ pub async fn search3(
     extra_params.push(("songCount", &sc));
     extra_params.push(("songOffset", &so));
 
-    let results = fan_out(state.backends(), "search3", &extra_params, &auth.auth_source()).await?;
+    let results = fan_out(
+        state.backends(),
+        "search3",
+        &extra_params,
+        &auth.auth_source(),
+    )
+    .await?;
     let mut merged = merge_search_results(
         results,
         artist_offset.saturating_add(artist_count).min(MAX_WINDOW),

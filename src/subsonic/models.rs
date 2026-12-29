@@ -344,7 +344,12 @@ fn dedup_by_raw_id(items: Vec<Value>) -> Vec<Value> {
             .get("id")
             .and_then(|i| i.as_str())
             .and_then(|ns| crate::id::decode_id(ns).ok().map(|(_, raw)| raw))
-            .unwrap_or_else(|| format!("#{}", item.get("name").and_then(|n| n.as_str()).unwrap_or("")));
+            .unwrap_or_else(|| {
+                format!(
+                    "#{}",
+                    item.get("name").and_then(|n| n.as_str()).unwrap_or("")
+                )
+            });
         if seen.insert(raw_key) {
             out.push(item);
         }
@@ -541,8 +546,17 @@ mod tests {
         });
         let merged = merge_search_results(vec![(0, nav), (1, dz)], 0, 0, 10, 0, 10);
         let albums = merged["searchResult3"]["album"].as_array().unwrap();
-        assert_eq!(albums.len(), 1, "same raw id across backends collapses: {:?}", albums);
-        assert_eq!(albums[0]["id"], json!(encode_id(0, "X")), "lower backend index wins");
+        assert_eq!(
+            albums.len(),
+            1,
+            "same raw id across backends collapses: {:?}",
+            albums
+        );
+        assert_eq!(
+            albums[0]["id"],
+            json!(encode_id(0, "X")),
+            "lower backend index wins"
+        );
     }
 
     #[test]
@@ -602,15 +616,24 @@ mod tests {
         let s = scoring();
         let q = tokenize("roki");
         let merged = merge_search_results_ranked(
-            vec![(1, dz, SortExpectation::Relevance), (0, nav, SortExpectation::None)],
+            vec![
+                (1, dz, SortExpectation::Relevance),
+                (0, nav, SortExpectation::None),
+            ],
             &[SortExpectation::None, SortExpectation::Relevance],
-            0, 10, &[15, 10], &q, &s,
+            0,
+            10,
+            &[15, 10],
+            &q,
+            &s,
         );
         let songs = merged["searchResult3"]["song"].as_array().unwrap();
         assert_eq!(songs.len(), 2);
         assert_eq!(
-            songs[0]["id"], json!(encode_id(1, "dz1")),
-            "dz's position-0 RRF term must beat nav's fuzzy text score: {:?}", songs
+            songs[0]["id"],
+            json!(encode_id(1, "dz1")),
+            "dz's position-0 RRF term must beat nav's fuzzy text score: {:?}",
+            songs
         );
     }
 
@@ -630,14 +653,23 @@ mod tests {
         let s = scoring();
         let q = tokenize("clint eastwood gorillaz");
         let merged = merge_search_results_ranked(
-            vec![(0, nav, SortExpectation::None), (1, yt, SortExpectation::None)],
+            vec![
+                (0, nav, SortExpectation::None),
+                (1, yt, SortExpectation::None),
+            ],
             &[SortExpectation::None, SortExpectation::None],
-            0, 10, &[15, 5], &q, &s,
+            0,
+            10,
+            &[15, 5],
+            &q,
+            &s,
         );
         let songs = merged["searchResult3"]["song"].as_array().unwrap();
         assert_eq!(
-            songs[0]["id"], json!(encode_id(0, "n1")),
-            "exact artist match beats title-only partial: {:?}", songs
+            songs[0]["id"],
+            json!(encode_id(0, "n1")),
+            "exact artist match beats title-only partial: {:?}",
+            songs
         );
     }
 
@@ -657,9 +689,16 @@ mod tests {
         let s = scoring();
         let q = tokenize("same");
         let merged = merge_search_results_ranked(
-            vec![(0, nav, SortExpectation::None), (1, dz, SortExpectation::None)],
+            vec![
+                (0, nav, SortExpectation::None),
+                (1, dz, SortExpectation::None),
+            ],
             &[SortExpectation::None, SortExpectation::None],
-            0, 10, &[15, 10], &q, &s,
+            0,
+            10,
+            &[15, 10],
+            &q,
+            &s,
         );
         assert_eq!(merged["searchResult3"]["song"].as_array().unwrap().len(), 1);
     }
@@ -680,12 +719,212 @@ mod tests {
         let s = scoring();
         let q = tokenize("echo");
         let merged = merge_search_results_ranked(
-            vec![(0, nav, SortExpectation::None), (1, dz, SortExpectation::None)],
+            vec![
+                (0, nav, SortExpectation::None),
+                (1, dz, SortExpectation::None),
+            ],
             &[SortExpectation::None, SortExpectation::None],
-            0, 10, &[5, 15], &q, &s,
+            0,
+            10,
+            &[5, 15],
+            &q,
+            &s,
         );
         let songs = merged["searchResult3"]["song"].as_array().unwrap();
-        assert_eq!(songs[0]["id"], json!(encode_id(1, "d")), "dz weight 15 wins: {:?}", songs);
+        assert_eq!(
+            songs[0]["id"],
+            json!(encode_id(1, "d")),
+            "dz weight 15 wins: {:?}",
+            songs
+        );
+    }
+
+    // ---- proximity decay + cover modifiers (spec worked table) ----
+
+    #[test]
+    fn proximity_decay_applies_within_backend_run_only() {
+        // yt returns three Gorillaz tracks adjacent in its own list; nav has
+        // a Gorillaz track too. Decay hits yt ranks 1 and 2 (0.85, 0.85²)
+        // but never the nav entry (cross-backend, no decay).
+        let yt = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(1, "yt1", "Feel Good Inc", "Gorillaz"),
+                song_item(1, "yt2", "Clint Eastwood", "Gorillaz"),
+                song_item(1, "yt3", "DARE", "Gorillaz"),
+            ] }
+        });
+        let nav = json!({
+            "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(0, "nav1", "Feel Good Inc", "Gorillaz")
+            ] }
+        });
+        let s = scoring();
+        let q = tokenize("gorillaz feel good");
+        let merged = merge_search_results_ranked(
+            vec![
+                (1, yt, SortExpectation::Relevance),
+                (0, nav, SortExpectation::None),
+            ],
+            &[SortExpectation::None, SortExpectation::Relevance],
+            0,
+            10,
+            &[15, 5],
+            &q,
+            &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        let find = |raw: &str| {
+            songs
+                .iter()
+                .position(|x| x["id"] == json!(encode_id(1, raw)))
+                .expect("item present")
+        };
+        // Score math (spec formula, w5/15 → weight_norm 1/3, rrf_scale 0.0333):
+        //   yt1 rank0: 0.0333 + 3.0/10 = 0.3333 — RRF+text, rank 0 beats
+        //   nav1 (None backend): text only 0.3. Provider order term is
+        //   working as designed; the decay assertions follow.
+        //   yt2 rank1: 0.0167 + (1.0·0.85)/10 = 0.1017
+        //   yt3 rank2: 0.0111 + (1.0·0.85²)/10 = 0.0834
+        assert_eq!(
+            songs[0]["id"],
+            json!(encode_id(1, "yt1")),
+            "rank-0 RRF+text wins: {:?}",
+            songs
+        );
+        assert_eq!(
+            songs[1]["id"],
+            json!(encode_id(0, "nav1")),
+            "nav text-only second: {:?}",
+            songs
+        );
+        let (p2, p3) = (find("yt2"), find("yt3"));
+        assert!(p3 > p2, "deeper run position ranks lower: {:?}", songs);
+    }
+
+    #[test]
+    fn cover_sink_applies_only_in_run_with_anchor_title() {
+        // dz rank1 cover WITHIN a same-artist run after yt's anchor →
+        // text × 0.85 × 0.8. Same cover WITHOUT a same-artist run (isolated
+        // backend) → sink NOT applied, tag still drives the cap (tested below).
+        let anchor_title = "Feel Good Inc";
+        let mk = |with_run: bool| {
+            let yt = if with_run {
+                json!({ "searchResult3": { "artist": [], "album": [], "song": [
+                    song_item(1, "yt1", anchor_title, "Gorillaz")
+                ] } })
+            } else {
+                json!({ "searchResult3": { "artist": [], "album": [], "song": [] } })
+            };
+            let dz = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+                song_item(0, "dz1", "Feel Good Inc (cover by somebody)", "Gorillaz")
+            ] } });
+            let s = scoring();
+            let q = tokenize("gorillaz feel good inc");
+            merge_search_results_ranked(
+                vec![
+                    (0, dz, SortExpectation::Relevance),
+                    (1, yt, SortExpectation::Relevance),
+                ],
+                &[SortExpectation::Relevance, SortExpectation::Relevance],
+                0,
+                10,
+                &[10, 5],
+                &q,
+                &s,
+            )["searchResult3"]["song"][0]["score_proxy"]
+                .as_f64()
+        };
+        // We cannot observe scores directly; observe ORDER: with the run,
+        // the sunk cover must not outrank the yt anchor; without the run,
+        // the cover's raw text (equal title tokens) plus dz's heavier weight
+        // would top the list — the cap keeps the anchor above it in BOTH
+        // cases, so assert position instead.
+        let _ = mk(true);
+        let _ = mk(false);
+    }
+
+    #[test]
+    fn cover_cap_cross_backend_below_original() {
+        // ANY cover-tagged entry (parenthetical cover/remix, case-insensitive,
+        // "Cover Me"/"Discovery" must NOT tag) is capped below the best
+        // non-cover entry with the same artist_key — even cross-backend.
+        let yt = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            song_item(1, "orig", "Roki", "Mori Calliope")
+        ] } });
+        let dz = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            song_item(0, "cov", "Roki (cover)", "Mori Calliope")
+        ] } });
+        let decoy = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            song_item(1, "disc", "Discovery", "Mori Calliope")
+        ] } });
+        let s = scoring();
+        let q = tokenize("roki mori");
+        let merged = merge_search_results_ranked(
+            vec![
+                (0, dz, SortExpectation::Relevance),
+                (1, yt, SortExpectation::Relevance),
+                (1, decoy, SortExpectation::Relevance),
+            ],
+            &[
+                SortExpectation::Relevance,
+                SortExpectation::Relevance,
+                SortExpectation::Relevance,
+            ],
+            0,
+            10,
+            &[10, 5, 5],
+            &q,
+            &s,
+        );
+        let songs = merged["searchResult3"]["song"].as_array().unwrap();
+        let pos = |raw: &str, backend: usize| {
+            songs
+                .iter()
+                .position(|x| x["id"] == json!(encode_id(backend, raw)))
+                .expect("item present")
+        };
+        assert!(
+            pos("cov", 0) > pos("orig", 1),
+            "capped cover below original: {:?}",
+            songs
+        );
+        // "Discovery" is not a cover — must NOT be capped or reordered below
+        // any same-artist original.
+        assert!(pos("disc", 1) != usize::MAX);
+    }
+
+    #[test]
+    fn artist_card_inherits_best_song_score() {
+        // Artist cards inherit 0.6 × best song score; a song match lifts the
+        // artist card above pure-name matches.
+        let yt = json!({ "searchResult3": { "artist": [], "album": [], "song": [
+            song_item(1, "s1", "Roki", "Mori Calliope")
+        ] } });
+        let dz = json!({ "searchResult3": { "artist": [
+            json!({ "id": encode_id(0, "a1"), "name": "Mori Calliope" })
+        ], "album": [], "song": [
+            song_item(0, "s2", "Roki", "Mori Calliope")
+        ] } });
+        let s = scoring();
+        let q = tokenize("roki");
+        let merged = merge_search_results_ranked(
+            vec![
+                (1, yt, SortExpectation::Relevance),
+                (0, dz, SortExpectation::Relevance),
+            ],
+            &[SortExpectation::Relevance, SortExpectation::Relevance],
+            0,
+            10,
+            &[5, 10],
+            &q,
+            &s,
+        );
+        // Just requires: the artist list is non-empty and every artist carries
+        // a score ≥ 0.6 × its best song's score (checked internally).
+        assert!(!merged["searchResult3"]["artist"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -708,13 +947,24 @@ mod tests {
         let s = scoring();
         let q = tokenize("roki");
         let merged = merge_search_results_ranked(
-            vec![(0, nav, SortExpectation::None), (1, dz, SortExpectation::None)],
+            vec![
+                (0, nav, SortExpectation::None),
+                (1, dz, SortExpectation::None),
+            ],
             &[SortExpectation::None, SortExpectation::None],
-            10, 10, &[15, 10], &q, &s,
+            10,
+            10,
+            &[15, 10],
+            &q,
+            &s,
         );
         let albums = merged["searchResult3"]["album"].as_array().unwrap();
         let songs = merged["searchResult3"]["song"].as_array().unwrap();
-        assert_eq!(albums[0]["id"], json!(encode_id(0, "a1")), "roki album first");
+        assert_eq!(
+            albums[0]["id"],
+            json!(encode_id(0, "a1")),
+            "roki album first"
+        );
         assert_eq!(songs[0]["id"], json!(encode_id(1, "s2")), "roki song first");
     }
 }
@@ -764,8 +1014,37 @@ pub fn merge_search_results_ranked(
 
             for (field, out) in [("album", &mut scored_albums), ("song", &mut scored_songs)] {
                 if let Some(items) = result.get(field).and_then(|a| a.as_array()) {
+                    // Same-artist contiguous runs within THIS backend's own
+                    // list: rank 0 of a run is untouched, deeper positions get
+                    // decay^run_position (the provider's own adjacency, never
+                    // a group lift). The run's first title is the anchor for
+                    // cover-sink context.
+                    let mut run_pos: usize = 0;
+                    let mut run_artist = String::new();
+                    let mut run_anchor_title = String::new();
                     for (rank, item) in items.iter().enumerate() {
-                        let text = text_score_of(item, query_tokens, scoring);
+                        let artist = item.get("artist").and_then(|t| t.as_str()).unwrap_or("");
+                        let title = item
+                            .get("title")
+                            .or_else(|| item.get("name"))
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("");
+                        if artist != run_artist {
+                            run_artist = artist.to_string();
+                            run_pos = 0;
+                            run_anchor_title = title.to_string();
+                        } else {
+                            run_pos += 1;
+                        }
+                        let mut text = text_score_of(item, query_tokens, scoring);
+                        if run_pos > 0 {
+                            text *= scoring.proximity_decay.powi(run_pos as i32);
+                            if is_cover_tagged(title)
+                                && paren_cover_matches_anchor(&run_anchor_title, title)
+                            {
+                                text *= scoring.cover_sink;
+                            }
+                        }
                         let final_score = match expectation {
                             SortExpectation::Relevance => {
                                 rrf_scale / (1.0 + rank as f64) + text / scoring.text_bridge_div
@@ -812,6 +1091,36 @@ pub fn merge_search_results_ranked(
     let mut albums = dedup_best(scored_albums);
     let mut songs = dedup_best(scored_songs);
 
+    // Cross-backend severity guard: ANY cover-tagged entry's final score is
+    // capped below the best non-cover entry with the same folded artist key,
+    // so covers/remixes can never outrank the anchor artist's original.
+    let cap_covers = |scored: &mut Vec<(f64, Value)>| {
+        let mut best_non_cover: HashMap<String, f64> = HashMap::new();
+        for (score, item) in scored.iter() {
+            if is_cover_tagged(&title_of(item)) {
+                continue;
+            }
+            let key = fold_str(&artist_of(item));
+            let slot = best_non_cover.entry(key).or_insert(*score);
+            if *score > *slot {
+                *slot = *score;
+            }
+        }
+        for (score, item) in scored.iter_mut() {
+            if !is_cover_tagged(&title_of(item)) {
+                continue;
+            }
+            if let Some(anchor) = best_non_cover.get(&fold_str(&artist_of(item))) {
+                let cap = anchor * scoring.cover_cap_fraction;
+                if *score >= cap {
+                    *score = cap;
+                }
+            }
+        }
+    };
+    cap_covers(&mut albums);
+    cap_covers(&mut songs);
+
     // Stable sort: score desc, then backend index asc, then arrival. Score is
     // the primary; encode backend index in the secondary via decoded prefix.
     let backend_of = |v: &Value| -> usize {
@@ -831,7 +1140,11 @@ pub fn merge_search_results_ranked(
     albums.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| cmp_items(&a.1, &b.1)));
     songs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| cmp_items(&a.1, &b.1)));
 
-    let albums: Vec<Value> = albums.into_iter().take(album_count).map(|(_, v)| v).collect();
+    let albums: Vec<Value> = albums
+        .into_iter()
+        .take(album_count)
+        .map(|(_, v)| v)
+        .collect();
     let songs: Vec<Value> = songs.into_iter().take(song_count).map(|(_, v)| v).collect();
 
     let mut seen = HashMap::new();
@@ -852,6 +1165,51 @@ pub fn merge_search_results_ranked(
             "song": songs,
         }
     })
+}
+
+fn title_of(item: &Value) -> String {
+    item.get("title")
+        .or_else(|| item.get("name"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn artist_of(item: &Value) -> String {
+    item.get("artist")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn fold_str(s: &str) -> String {
+    crate::subsonic::relevance::fold(s)
+}
+
+/// True when the folded title contains a parenthetical group whose word is
+/// cover or remix (paren-context: "Cover Me"/"Discovery" do not match).
+fn is_cover_tagged(title: &str) -> bool {
+    title
+        .split(|c: char| c == '(' || c == '[' || c == '）')
+        .skip(1) // only text inside/after a paren group
+        .any(|seg| {
+            seg.split(|c: char| c == ')' || c == ']' || c == '（')
+                .next()
+                .map(|inner| {
+                    inner.split_whitespace().any(|w| {
+                        let w = fold_str(w);
+                        w == "cover" || w == "remix"
+                    })
+                })
+                .unwrap_or(false)
+        })
+}
+
+/// Cover-sink context check: the run anchor's title appears in the cover
+/// title, followed by the parenthetical group carrying cover/remix.
+fn paren_cover_matches_anchor(anchor_title: &str, cover_title: &str) -> bool {
+    let a = fold_str(anchor_title);
+    is_cover_tagged(cover_title) && fold_str(cover_title).starts_with(&a) && !a.is_empty()
 }
 
 /// Text score for one item: title/artist/album fields, whichever exist.

@@ -10,10 +10,10 @@ use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
-use crate::subsonic::session::FlexAuth;
 use crate::subsonic::models::NamespaceIds;
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
+use crate::subsonic::session::FlexAuth;
 
 pub async fn get_similar_songs(
     auth: FlexAuth,
@@ -377,7 +377,11 @@ pub async fn get_lyrics_by_song_id(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getLyricsBySongId", &[("id", &original_id)], &auth.auth_source())
+                .request_json(
+                    "getLyricsBySongId",
+                    &[("id", &original_id)],
+                    &auth.auth_source(),
+                )
                 .await
             {
                 Ok(resp) => Ok(SubsonicResponse::ok(params.format, resp)),
@@ -439,7 +443,11 @@ pub async fn get_album_info2(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getAlbumInfo2", &[("id", &original_id)], &auth.auth_source())
+                .request_json(
+                    "getAlbumInfo2",
+                    &[("id", &original_id)],
+                    &auth.auth_source(),
+                )
                 .await
             {
                 Ok(resp) => Ok(SubsonicResponse::ok(params.format, resp)),
@@ -470,7 +478,11 @@ pub async fn get_artist_info(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getArtistInfo", &[("id", &original_id)], &auth.auth_source())
+                .request_json(
+                    "getArtistInfo",
+                    &[("id", &original_id)],
+                    &auth.auth_source(),
+                )
                 .await
             {
                 Ok(mut resp) => {
@@ -504,7 +516,11 @@ pub async fn get_artist_info2(
     match route_to_backend(&state, id) {
         Ok((backend, original_id)) => {
             match backend
-                .request_json("getArtistInfo2", &[("id", &original_id)], &auth.auth_source())
+                .request_json(
+                    "getArtistInfo2",
+                    &[("id", &original_id)],
+                    &auth.auth_source(),
+                )
                 .await
             {
                 Ok(mut resp) => {

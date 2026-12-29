@@ -6,12 +6,12 @@ use tracing::debug;
 use crate::error::FugueError;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
-use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::favorites_db;
 use crate::subsonic::models::NamespaceIds;
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
+use crate::subsonic::session::FlexAuth;
 
 pub async fn star(
     auth: FlexAuth,
@@ -238,7 +238,9 @@ pub async fn scrobble(
         extra.push(("submission", s));
     }
 
-    backend.request_json("scrobble", &extra, &auth.auth_source()).await?;
+    backend
+        .request_json("scrobble", &extra, &auth.auth_source())
+        .await?;
 
     // Broadcast now-playing to friends if social is enabled and this is a "now playing" scrobble
     let is_submission = params

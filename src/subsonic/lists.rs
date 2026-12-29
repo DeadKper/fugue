@@ -9,12 +9,12 @@ use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
-use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::favorites_db;
 use crate::subsonic::models::{merge_album_lists, merge_random_songs, NamespaceIds};
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
+use crate::subsonic::session::FlexAuth;
 
 pub async fn get_album_list(
     auth: FlexAuth,
@@ -50,8 +50,17 @@ pub async fn get_album_list(
     }
 
     let extra = filter_params(&params.raw, "type", &list_type);
-    let extra_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let results = fan_out(state.backends(), "getAlbumList", &extra_refs, &auth.auth_source()).await?;
+    let extra_refs: Vec<(&str, &str)> = extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let results = fan_out(
+        state.backends(),
+        "getAlbumList",
+        &extra_refs,
+        &auth.auth_source(),
+    )
+    .await?;
     let mut merged = merge_album_lists(results, &list_type, size, offset);
 
     // Rename albumList2 to albumList for this endpoint
@@ -118,8 +127,17 @@ pub async fn get_album_list2(
     }
 
     let extra = filter_params(&params.raw, "type", &list_type);
-    let extra_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let results = fan_out(state.backends(), "getAlbumList2", &extra_refs, &auth.auth_source()).await?;
+    let extra_refs: Vec<(&str, &str)> = extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let results = fan_out(
+        state.backends(),
+        "getAlbumList2",
+        &extra_refs,
+        &auth.auth_source(),
+    )
+    .await?;
     let mut merged = merge_album_lists(results, &list_type, size, offset);
     canon::apply(&state, &mut merged).await;
 
@@ -130,10 +148,24 @@ pub async fn get_album_list2(
 /// fromYear, toYear, ...), dropping auth/standard keys and pagination keys
 /// (size/offset/musicFolderId stay merge-local so merge_album_lists' slicing
 /// remains the single pagination authority).
-fn filter_params(raw: &HashMap<String, String>, type_key: &str, type_value: &str) -> Vec<(String, String)> {
+fn filter_params(
+    raw: &HashMap<String, String>,
+    type_key: &str,
+    type_value: &str,
+) -> Vec<(String, String)> {
     const SKIP: &[&str] = &[
-        "u", "t", "s", "p", "v", "c", "f", "format", "apiKey",
-        "size", "offset", "musicFolderId",
+        "u",
+        "t",
+        "s",
+        "p",
+        "v",
+        "c",
+        "f",
+        "format",
+        "apiKey",
+        "size",
+        "offset",
+        "musicFolderId",
     ];
     let mut out: Vec<(String, String)> = vec![(type_key.to_string(), type_value.to_string())];
     for (k, v) in raw {
@@ -168,9 +200,31 @@ mod tests {
         let extra = filter_params(&raw, "type", "byGenre");
         let keys: Vec<&str> = extra.iter().map(|(k, _)| k.as_str()).collect();
 
-        assert!(keys.contains(&"genre"), "genre must be forwarded: {:?}", keys);
-        for banned in ["size", "offset", "musicFolderId", "u", "t", "s", "p", "v", "c", "f", "format", "apiKey"] {
-            assert!(!keys.contains(&banned), "{} must NOT be forwarded: {:?}", banned, keys);
+        assert!(
+            keys.contains(&"genre"),
+            "genre must be forwarded: {:?}",
+            keys
+        );
+        for banned in [
+            "size",
+            "offset",
+            "musicFolderId",
+            "u",
+            "t",
+            "s",
+            "p",
+            "v",
+            "c",
+            "f",
+            "format",
+            "apiKey",
+        ] {
+            assert!(
+                !keys.contains(&banned),
+                "{} must NOT be forwarded: {:?}",
+                banned,
+                keys
+            );
         }
     }
 
@@ -185,8 +239,16 @@ mod tests {
 
         let extra = filter_params(&raw, "type", "byYear");
         let keys: Vec<&str> = extra.iter().map(|(k, _)| k.as_str()).collect();
-        assert!(keys.contains(&"fromYear") && keys.contains(&"toYear"), "{:?}", keys);
-        assert!(!keys.contains(&"size") && !keys.contains(&"offset"), "{:?}", keys);
+        assert!(
+            keys.contains(&"fromYear") && keys.contains(&"toYear"),
+            "{:?}",
+            keys
+        );
+        assert!(
+            !keys.contains(&"size") && !keys.contains(&"offset"),
+            "{:?}",
+            keys
+        );
     }
 }
 
@@ -286,7 +348,14 @@ pub async fn get_random_songs(
     }
 
     if !live.is_empty() {
-        match fan_out(&live, "getRandomSongs", &[("size", "50")], &auth.auth_source()).await {
+        match fan_out(
+            &live,
+            "getRandomSongs",
+            &[("size", "50")],
+            &auth.auth_source(),
+        )
+        .await
+        {
             Ok(results) => {
                 let merged = merge_random_songs(results, size.max(50));
                 if let Some(live_songs) = merged

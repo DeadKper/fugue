@@ -25,7 +25,9 @@ fn damerau_distance(a: &[u8], b: &[u8]) -> usize {
     for i in 1..=la {
         for j in 1..=lb {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            let mut best = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 best = best.min(d[i - 2][j - 2] + 1);
             }
@@ -90,12 +92,7 @@ pub fn text_score(
         + field_score(album, query_tokens, scoring.album_mult, scoring)
 }
 
-fn field_score(
-    field: &str,
-    query_tokens: &[String],
-    mult: f64,
-    scoring: &ResolvedScoring,
-) -> f64 {
+fn field_score(field: &str, query_tokens: &[String], mult: f64, scoring: &ResolvedScoring) -> f64 {
     if field.is_empty() {
         return 0.0;
     }
@@ -110,7 +107,11 @@ fn field_score(
             .map(|w| token_similarity(qt, w))
             .fold(0.0f64, f64::max);
         if best >= scoring.similarity_floor {
-            let raw = if best >= 1.0 { 1.0 } else { best * scoring.fuzzy_mult };
+            let raw = if best >= 1.0 {
+                1.0
+            } else {
+                best * scoring.fuzzy_mult
+            };
             contributions.push(raw);
         }
     }

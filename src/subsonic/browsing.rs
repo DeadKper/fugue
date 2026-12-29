@@ -10,11 +10,11 @@ use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
-use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::models::{merge_artist_indexes, NamespaceIds};
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::response::SubsonicResponse;
+use crate::subsonic::session::FlexAuth;
 
 pub async fn get_music_folders(
     _auth: FlexAuth,
@@ -128,7 +128,11 @@ pub async fn get_artist(
             }
             if let Ok((sib_backend, sib_original_id)) = route_to_backend(&state, sibling_id) {
                 if let Ok(mut sib_resp) = sib_backend
-                    .request_json("getArtist", &[("id", &sib_original_id)], &auth.auth_source())
+                    .request_json(
+                        "getArtist",
+                        &[("id", &sib_original_id)],
+                        &auth.auth_source(),
+                    )
                     .await
                 {
                     sib_resp.namespace_ids(sib_backend.index);

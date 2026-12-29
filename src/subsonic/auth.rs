@@ -92,7 +92,10 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         if let Some(api_key) = params.get("apiKey") {
             return verify_api_key(state, api_key)
                 .await
-                .map(|username| AuthenticatedUser { username, client_auth: None });
+                .map(|username| AuthenticatedUser {
+                    username,
+                    client_auth: None,
+                });
         }
 
         // Relay mode: validate against the relay endpoint, per request.
@@ -107,13 +110,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             (params.get("t"), params.get("s"), params.get("u"))
         {
             if let Some(creds) =
-                crate::subsonic::session::resolve_session_creds(
-                    state,
-                    username_ref,
-                    t,
-                    s,
-                )
-                .await
+                crate::subsonic::session::resolve_session_creds(state, username_ref, t, s).await
             {
                 debug!("auth ok user={} method=session-token", username);
                 return Ok(AuthenticatedUser {
@@ -125,7 +122,10 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         if let Some(relay) = &auth_config.relay {
             relay_validate(state.http_client(), &relay.url, &params).await?;
             debug!("auth ok user={} method=relay", username);
-            return Ok(AuthenticatedUser { username, client_auth });
+            return Ok(AuthenticatedUser {
+                username,
+                client_auth,
+            });
         }
 
         // Legacy config-users mode (no relay configured).
@@ -526,8 +526,7 @@ mod relay_tests {
     fn client_auth_from_params_extracts_plaintext_and_decodes_enc() {
         let mut p = HashMap::new();
         p.insert("u".into(), "missael".into());
-        p.insert("p".into(), "enc:".to_string()
-            + &hex::encode("plainpw"));
+        p.insert("p".into(), "enc:".to_string() + &hex::encode("plainpw"));
         match client_auth_from_params(&p).unwrap() {
             Some(ClientAuth::Plain { username, password }) => {
                 assert_eq!(username, "missael");
@@ -556,20 +555,19 @@ mod relay_tests {
         assert!(client_auth_from_params(&p).unwrap().is_none());
         assert!(client_auth_from_params(&HashMap::new()).unwrap().is_none());
 
-    /// Regression: navidrome's /rest/ping answers XML by default; the
-    /// first deploy rejected every client because relay_validate only
-    /// parsed JSON. Expected: XML ok passes, XML failed rejects.
-    #[test]
-    fn parse_ping_status_accepts_navidrome_xml_and_rejects_failed() {
-        let xml_ok = r#"<?xml version="1.0" encoding="UTF-8"?>"#
-            .to_string()
-            + r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1"></subsonic-response>"#;
-        assert!(parse_ping_status(&xml_ok));
-        let xml_failed = xml_ok.replace("status=\"ok\"", "status=\"failed\"");
-        assert!(!parse_ping_status(&xml_failed));
-        assert!(parse_ping_status(
-            r#"{"subsonic-response":{"status":"ok"}}"#
-        ));
-    }
+        /// Regression: navidrome's /rest/ping answers XML by default; the
+        /// first deploy rejected every client because relay_validate only
+        /// parsed JSON. Expected: XML ok passes, XML failed rejects.
+        #[test]
+        fn parse_ping_status_accepts_navidrome_xml_and_rejects_failed() {
+            let xml_ok = r#"<?xml version="1.0" encoding="UTF-8"?>"#.to_string()
+                + r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1"></subsonic-response>"#;
+            assert!(parse_ping_status(&xml_ok));
+            let xml_failed = xml_ok.replace("status=\"ok\"", "status=\"failed\"");
+            assert!(!parse_ping_status(&xml_failed));
+            assert!(parse_ping_status(
+                r#"{"subsonic-response":{"status":"ok"}}"#
+            ));
+        }
     }
 }

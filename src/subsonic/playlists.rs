@@ -9,12 +9,12 @@ use crate::proxy::router::route_to_backend;
 use crate::social::collab_playlist::{self, CollabTrack, PlaylistOp};
 use crate::social::crdt::{self, CrdtOp, CrdtOpKind};
 use crate::state::AppState;
-use crate::subsonic::session::FlexAuth;
 use crate::subsonic::canon;
 use crate::subsonic::models::{merge_playlists, NamespaceIds};
 use crate::subsonic::params::SubsonicParams;
 use crate::subsonic::playlist_db;
 use crate::subsonic::response::SubsonicResponse;
+use crate::subsonic::session::FlexAuth;
 
 /// Merge local + remote + collaborative playlists.
 pub async fn get_playlists(
@@ -87,7 +87,11 @@ pub async fn get_playlist(
                     match route_to_backend(&state, track_id) {
                         Ok((backend, original_id)) => {
                             match backend
-                                .request_json("getSong", &[("id", &original_id)], &auth.auth_source())
+                                .request_json(
+                                    "getSong",
+                                    &[("id", &original_id)],
+                                    &auth.auth_source(),
+                                )
                                 .await
                             {
                                 Ok(mut song_resp) => {
@@ -353,7 +357,9 @@ pub async fn update_playlist(
         extra.push(("public", p));
     }
 
-    backend.request_json("updatePlaylist", &extra, &auth.auth_source()).await?;
+    backend
+        .request_json("updatePlaylist", &extra, &auth.auth_source())
+        .await?;
     Ok(SubsonicResponse::empty(params.format))
 }
 
@@ -396,7 +402,11 @@ pub async fn delete_playlist(
         id, backend.name
     );
     backend
-        .request_json("deletePlaylist", &[("id", &original_id)], &auth.auth_source())
+        .request_json(
+            "deletePlaylist",
+            &[("id", &original_id)],
+            &auth.auth_source(),
+        )
         .await?;
 
     Ok(SubsonicResponse::empty(params.format))

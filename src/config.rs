@@ -386,7 +386,8 @@ impl Config {
                 }
                 "internal" => {
                     let internal = self.auth.internal.as_ref();
-                    let ok = internal.is_some_and(|i| !i.username.is_empty() && !i.password.is_empty());
+                    let ok =
+                        internal.is_some_and(|i| !i.username.is_empty() && !i.password.is_empty());
                     if !ok {
                         return Err(format!(
                             "backend '{}' has auth_mode=internal but [auth.internal] username/password is missing",
@@ -429,10 +430,7 @@ url = "http://navidrome:4533"
 
     #[test]
     fn passthrough_without_relay_url_fails() {
-        let config = base_config(
-            r#"auth_mode = "passthrough""#,
-            "[auth]\n",
-        );
+        let config = base_config(r#"auth_mode = "passthrough""#, "[auth]\n");
         assert_eq!(
             config.validate_auth(),
             Err("backend 'nav' has auth_mode=passthrough but [auth.relay] url is not set".into()),
@@ -446,7 +444,7 @@ url = "http://navidrome:4533"
             r#"[auth]
 [auth.relay]
 url = "http://navidrome:4533"
-"#
+"#,
         );
         assert_eq!(config.validate_auth(), Ok(()));
     }
@@ -460,18 +458,18 @@ password = "x""#,
             r#"[auth]
 [auth.relay]
 url = "http://navidrome:4533"
-"#
+"#,
         );
         let msg = config.validate_auth().unwrap_err();
-        assert!(msg.contains("passthrough but also username/password"), "got: {msg}");
+        assert!(
+            msg.contains("passthrough but also username/password"),
+            "got: {msg}"
+        );
     }
 
     #[test]
     fn static_requires_creds() {
-        let config = base_config(
-            r#"auth_mode = "static""#,
-            "[auth]\n",
-        );
+        let config = base_config(r#"auth_mode = "static""#, "[auth]\n");
         assert_eq!(
             config.validate_auth(),
             Err("backend 'nav' has auth_mode=static but is missing username or password".into()),
@@ -485,7 +483,7 @@ url = "http://navidrome:4533"
             r#"[auth]
 [auth.relay]
 url = "http://navidrome:4533"
-"#
+"#,
         );
         let msg = config.validate_auth().unwrap_err();
         assert!(msg.contains("[auth.internal]"), "got: {msg}");
@@ -512,7 +510,7 @@ password = "svc""#,
             r#"[auth]
 [auth.relay]
 url = "http://navidrome:4533"
-"#
+"#,
         );
         let msg = config.validate_auth().unwrap_err();
         assert!(msg.contains("unknown auth_mode 'magic'"), "got: {msg}");
@@ -569,9 +567,7 @@ weight = 5
 
     #[test]
     fn scoring_override_each_key() {
-        let config = scoring_config(
-            "[scoring]\nrrf_k = 5\ntext_bridge_div = 20\n",
-        );
+        let config = scoring_config("[scoring]\nrrf_k = 5\ntext_bridge_div = 20\n");
         let resolved = config.scoring.resolve();
         assert_eq!(resolved.rrf_k, 5.0);
         assert_eq!(resolved.text_bridge_div, 20.0);
@@ -630,6 +626,9 @@ not_a_real_key = 1
         );
         let dz = config.backends.iter().find(|b| b.name == "dz").unwrap();
         let msg = dz.sort_expectation().unwrap_err();
-        assert!(msg.contains("dz"), "error must name the backend, got: {msg}");
+        assert!(
+            msg.contains("dz"),
+            "error must name the backend, got: {msg}"
+        );
     }
 }
