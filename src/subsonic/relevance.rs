@@ -120,7 +120,13 @@ pub fn text_score(
         return 0.0;
     }
     let title_score = field_score(title, query_tokens, scoring.title_mult, scoring);
-    let artist_score = field_score(artist, query_tokens, scoring.artist_mult, scoring);
+    let artist_score = field_score_with_floor(
+        artist,
+        query_tokens,
+        scoring.artist_mult,
+        scoring,
+        scoring.artist_floor,
+    );
     let album_score = field_score(album, query_tokens, scoring.album_mult, scoring);
     // Self-titled albums (album ≈ title, either direction) contribute no
     // NEW evidence: zero the album's contribution so a same-named album
@@ -333,6 +339,20 @@ mod tests {
             &s,
         );
         assert_eq!(exact, 3.0, "positional exact triples still score 3.0");
+    }
+
+    #[test]
+    fn artist_floor_rejects_dist_one_coincidences() {
+        let s = default_scoring();
+        let q = tokenize("good code");
+        // "Y.C Tha Code" vs query token `good`: OSA 0.75 — dist-1 coincidence
+        // that passes the 0.5 base floor but must NOT count as an artist
+        // match under the 0.85 artist floor. `code` exact still does.
+        let score = text_score("", "Y.C Tha Code", "", &q, &s);
+        // Exact pair: token i=1 ↔ word j=3 → position decay 0.85² × mult 0.8.
+        // The KEY assertion: good↔code (0.75 OSA) is rejected by the artist
+        // floor — without it the score would be ≥ 0.578 + 0.5·0.9·0.8.
+        assert!((score - 0.578).abs() < 1e-3, "got {score}");
     }
 
     #[test]
