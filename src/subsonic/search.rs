@@ -203,9 +203,9 @@ pub async fn search3(
         merge_search_results_ranked(
             tagged,
             album_offset,
-            album_offset.saturating_add(album_count),
+            album_count,
             song_offset,
-            song_offset.saturating_add(song_count),
+            song_count,
             &weights,
             &tokens,
             &scoring,
