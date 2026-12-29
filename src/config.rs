@@ -30,6 +30,132 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub social: SocialConfig,
+    #[serde(default)]
+    pub scoring: ScoringConfig,
+}
+
+/// Search3 relevance-ranking constants (`[scoring]`). Every key optional;
+/// unknown keys rejected at load; per-key semantics in the ranking spec.
+#[derive(Debug, Default, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ScoringConfig {
+    #[serde(default)]
+    pub rrf_k: Option<f64>,
+    #[serde(default)]
+    pub text_bridge_div: Option<f64>,
+    #[serde(default)]
+    pub similarity_floor: Option<f64>,
+    #[serde(default)]
+    pub fuzzy_mult: Option<f64>,
+    #[serde(default)]
+    pub title_mult: Option<f64>,
+    #[serde(default)]
+    pub artist_mult: Option<f64>,
+    #[serde(default)]
+    pub album_mult: Option<f64>,
+    #[serde(default)]
+    pub proximity_decay: Option<f64>,
+    #[serde(default)]
+    pub cover_sink: Option<f64>,
+    #[serde(default)]
+    pub cover_cap_fraction: Option<f64>,
+    #[serde(default)]
+    pub artist_card_inherit: Option<f64>,
+    #[serde(default)]
+    pub token_score: Option<f64>,
+    #[serde(default)]
+    pub pair_cap_per_field: Option<usize>,
+    #[serde(default)]
+    pub max_weight: Option<f64>,
+}
+
+/// `ScoringConfig` with every default filled in. Built once at startup.
+#[derive(Debug, Clone)]
+pub struct ResolvedScoring {
+    pub rrf_k: f64,
+    pub text_bridge_div: f64,
+    pub similarity_floor: f64,
+    pub fuzzy_mult: f64,
+    pub title_mult: f64,
+    pub artist_mult: f64,
+    pub album_mult: f64,
+    pub proximity_decay: f64,
+    pub cover_sink: f64,
+    pub cover_cap_fraction: f64,
+    pub artist_card_inherit: f64,
+    pub token_score: f64,
+    pub pair_cap_per_field: usize,
+    pub max_weight: Option<f64>,
+}
+
+impl ScoringConfig {
+    pub fn resolve(&self) -> ResolvedScoring {
+        ResolvedScoring {
+            rrf_k: self.rrf_k.unwrap_or(10.0),
+            text_bridge_div: self.text_bridge_div.unwrap_or(10.0),
+            similarity_floor: self.similarity_floor.unwrap_or(0.5),
+            fuzzy_mult: self.fuzzy_mult.unwrap_or(0.9),
+            title_mult: self.title_mult.unwrap_or(1.0),
+            artist_mult: self.artist_mult.unwrap_or(0.8),
+            album_mult: self.album_mult.unwrap_or(0.5),
+            proximity_decay: self.proximity_decay.unwrap_or(0.85),
+            cover_sink: self.cover_sink.unwrap_or(0.8),
+            cover_cap_fraction: self.cover_cap_fraction.unwrap_or(0.95),
+            artist_card_inherit: self.artist_card_inherit.unwrap_or(0.6),
+            token_score: self.token_score.unwrap_or(1.0),
+            pair_cap_per_field: self.pair_cap_per_field.unwrap_or(3),
+            max_weight: self.max_weight,
+        }
+    }
+}
+
+/// Ranks the merged search3 output only when the backend's provider order
+/// is trusted. `None` backends contribute text scores alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortExpectation {
+    None,
+    Relevance,
+}
+
+/// Range checks that keep a bad `[scoring]` value from silently mis-ranking
+/// everything (e.g. `proximity_decay = 2.0` inverts the ordering).
+pub fn validate_scoring(scoring: &ResolvedScoring) -> Result<(), String> {
+    // Scale knobs — positive, unbounded.
+    if scoring.rrf_k <= 0.0 {
+        return Err(format!("[scoring].rrf_k = {} must be > 0", scoring.rrf_k));
+    }
+    if scoring.text_bridge_div <= 0.0 {
+        return Err(format!(
+            "[scoring].text_bridge_div = {} must be > 0",
+            scoring.text_bridge_div
+        ));
+    }
+    // Multipliers/decay/fractions — bounded (0, 1]. A value outside inverts
+    // the ordering (e.g. proximity_decay = 2.0 promotes later runs).
+    for (name, v) in [
+        ("similarity_floor", scoring.similarity_floor),
+        ("fuzzy_mult", scoring.fuzzy_mult),
+        ("title_mult", scoring.title_mult),
+        ("artist_mult", scoring.artist_mult),
+        ("album_mult", scoring.album_mult),
+        ("proximity_decay", scoring.proximity_decay),
+        ("cover_sink", scoring.cover_sink),
+        ("cover_cap_fraction", scoring.cover_cap_fraction),
+        ("artist_card_inherit", scoring.artist_card_inherit),
+    ] {
+        if v <= 0.0 || v > 1.0 {
+            return Err(format!("[scoring].{name} = {v} must be in (0, 1]"));
+        }
+    }
+    if scoring.pair_cap_per_field == 0 {
+        return Err("[scoring].pair_cap_per_field must be >= 1".into());
+    }
+    if let Some(mw) = scoring.max_weight {
+        if mw <= 0.0 {
+            return Err(format!("[scoring].max_weight = {mw} must be > 0"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -80,6 +206,24 @@ pub struct BackendConfig {
     /// auto-detection. Unset detects `bandcamp.com`.
     #[serde(default)]
     pub quirks: Option<String>,
+    /// Whether this backend's search3 lists arrive provider-relevance-ordered.
+    /// `relevance` earns an RRF position term; `none` (default) contributes
+    /// text scores only.
+    #[serde(default)]
+    pub search_sorted_by: Option<String>,
+}
+
+impl BackendConfig {
+    pub fn sort_expectation(&self) -> Result<SortExpectation, String> {
+        match self.search_sorted_by.as_deref() {
+            None | Some("none") => Ok(SortExpectation::None),
+            Some("relevance") => Ok(SortExpectation::Relevance),
+            Some(other) => Err(format!(
+                "backend '{}': unknown search_sorted_by = '{other}' (none|relevance)",
+                self.name
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -380,5 +524,112 @@ url = "http://navidrome:4533"
         let config = base_config("", "[auth]\n");
         let msg = config.validate_auth().unwrap_err();
         assert!(msg.contains("[auth.relay]"), "got: {msg}");
+    }
+
+    fn scoring_config(scoring_toml: &str) -> Config {
+        let raw = format!(
+            r#"
+[server]
+host = "127.0.0.1"
+port = 4533
+[auth]
+[[backends]]
+name = "nav"
+url = "http://navidrome:4533"
+weight = 15
+[[backends]]
+name = "yt"
+url = "http://fiesta-yt:8080"
+weight = 5
+{scoring_toml}
+"#
+        );
+        Figment::new().merge(Toml::string(&raw)).extract().unwrap()
+    }
+
+    #[test]
+    fn scoring_defaults_when_section_absent() {
+        let config = scoring_config("");
+        let resolved = config.scoring.resolve();
+        assert_eq!(resolved.rrf_k, 10.0);
+        assert_eq!(resolved.text_bridge_div, 10.0);
+        assert_eq!(resolved.similarity_floor, 0.5);
+        assert_eq!(resolved.fuzzy_mult, 0.9);
+        assert_eq!(resolved.title_mult, 1.0);
+        assert_eq!(resolved.artist_mult, 0.8);
+        assert_eq!(resolved.album_mult, 0.5);
+        assert_eq!(resolved.proximity_decay, 0.85);
+        assert_eq!(resolved.cover_sink, 0.8);
+        assert_eq!(resolved.cover_cap_fraction, 0.95);
+        assert_eq!(resolved.artist_card_inherit, 0.6);
+        assert_eq!(resolved.token_score, 1.0);
+        assert_eq!(resolved.pair_cap_per_field, 3);
+        assert!(resolved.max_weight.is_none());
+    }
+
+    #[test]
+    fn scoring_override_each_key() {
+        let config = scoring_config(
+            "[scoring]\nrrf_k = 5\ntext_bridge_div = 20\n",
+        );
+        let resolved = config.scoring.resolve();
+        assert_eq!(resolved.rrf_k, 5.0);
+        assert_eq!(resolved.text_bridge_div, 20.0);
+    }
+
+    #[test]
+    fn scoring_unknown_key_rejected() {
+        let raw = r#"
+[server]
+host = "127.0.0.1"
+port = 4533
+[auth]
+[[backends]]
+name = "nav"
+url = "http://navidrome:4533"
+[scoring]
+not_a_real_key = 1
+"#;
+        let result: Result<Config, _> = Figment::new().merge(Toml::string(raw)).extract();
+        assert!(result.is_err(), "unknown scoring key must fail load");
+    }
+
+    #[test]
+    fn scoring_multiplier_out_of_range_rejected() {
+        let config = scoring_config("[scoring]\nproximity_decay = 2.0\n");
+        let resolved = config.scoring.resolve();
+        let msg = validate_scoring(&resolved).unwrap_err();
+        assert!(msg.contains("proximity_decay"), "got: {msg}");
+    }
+
+    #[test]
+    fn search_sorted_by_default_none() {
+        let config = scoring_config("");
+        assert!(matches!(
+            config.backends[0].sort_expectation().unwrap(),
+            SortExpectation::None
+        ));
+    }
+
+    #[test]
+    fn search_sorted_by_relevance_accepted() {
+        let config = scoring_config(
+            "[[backends]]\nname = 'dz'\nurl = 'http://fiesta-dz:8080'\nsearch_sorted_by = 'relevance'\n",
+        );
+        let dz = config.backends.iter().find(|b| b.name == "dz").unwrap();
+        assert!(matches!(
+            dz.sort_expectation().unwrap(),
+            SortExpectation::Relevance
+        ));
+    }
+
+    #[test]
+    fn search_sorted_by_invalid_rejected() {
+        let config = scoring_config(
+            "[[backends]]\nname = 'dz'\nurl = 'http://fiesta-dz:8080'\nsearch_sorted_by = 'yes'\n",
+        );
+        let dz = config.backends.iter().find(|b| b.name == "dz").unwrap();
+        let msg = dz.sort_expectation().unwrap_err();
+        assert!(msg.contains("dz"), "error must name the backend, got: {msg}");
     }
 }

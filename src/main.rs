@@ -194,6 +194,16 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("Invalid config in '{}': {msg}", config_path);
         std::process::exit(1);
     }
+    if let Err(msg) = config::validate_scoring(&config.scoring.resolve()) {
+        eprintln!("Invalid config in '{}': {msg}", config_path);
+        std::process::exit(1);
+    }
+    for backend in &config.backends {
+        if let Err(msg) = backend.sort_expectation() {
+            eprintln!("Invalid config in '{}': {msg}", config_path);
+            std::process::exit(1);
+        }
+    }
 
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Serve => serve(config).await?,
