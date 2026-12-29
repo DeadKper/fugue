@@ -3,7 +3,7 @@
 //! `config::ResolvedScoring` (see docs/specs/2026-12-29-fugue-search-ranking.md
 //! in the stacks repo for the design contract).
 
-use crate::config::ResolvedScoring;
+use crate::config::{ResolvedScoring, ScoringConfig};
 
 /// Optimal string alignment distance (Damerau-Levenshtein restricted):
 /// insertions, deletions, substitutions and transpositions all cost 1.
@@ -55,13 +55,45 @@ pub fn fold(s: &str) -> String {
 }
 
 /// 1.0 when the folded tokens are equal, else the Damerau ratio.
+/// Initialism rule: a short query token whose folded letters appear in
+/// order inside the word matches at 0.9 (fuzzy_mult scale) — `fbk` ⊑
+/// `fubuki`. Gated by a minimum length so 1-char tokens never initialism-
+/// match (they'd subsequence-match almost anything).
 pub fn token_similarity(query_token: &str, word: &str) -> f64 {
+    token_pair_score(query_token, word, 1.0)
+}
+
+/// Final pair similarity at a given fuzzy discount: exact → 1.0, initialism
+/// (letters-in-order subsequence, min-chars gated) → fuzzy_mult × 1.0
+/// exactly once — no further discount downstream; everything else →
+/// Damerau ratio × fuzzy_mult.
+pub fn token_pair_score(query_token: &str, word: &str, fuzzy_mult: f64) -> f64 {
     let (q, w) = (fold(query_token), fold(word));
     if q == w {
         return 1.0;
     }
-    damerau_ratio(&q, &w)
+    let q_letters: Vec<char> = q.chars().filter(|c| c.is_alphanumeric()).collect();
+    if q_letters.len() >= INITIALISM_MIN_CHARS && q_letters.len() < w.chars().count() {
+        let mut wi = w.chars().peekable();
+        let mut matched = 0usize;
+        for &qc in &q_letters {
+            while let Some(&wc) = wi.peek() {
+                wi.next();
+                if wc == qc {
+                    matched += 1;
+                    break;
+                }
+            }
+        }
+        if matched == q_letters.len() {
+            return fuzzy_mult;
+        }
+    }
+    damerau_ratio(&q, &w) * fuzzy_mult
 }
+
+const INITIALISM_MIN_CHARS: usize = 2;
+const INITIALISM_SCORE: f64 = 0.9;
 
 /// Split on whitespace and common separators, then fold each token.
 pub fn tokenize(s: &str) -> Vec<String> {
@@ -112,39 +144,190 @@ pub fn text_score(
 }
 
 fn field_score(field: &str, query_tokens: &[String], mult: f64, scoring: &ResolvedScoring) -> f64 {
+    field_score_with_floor(field, query_tokens, mult, scoring, scoring.similarity_floor)
+}
+
+/// Pair-based field scoring: every (query-token, field-word) candidate pair
+/// with `sim >= floor` scores `sim × position_penalty^|i − j|` — matched
+/// pairs are consumed greedily (each token and each word used at most
+/// once), sorted by score desc, and the top `pair_cap_per_field` sum × mult.
+/// `floor` gates the RAW pair similarity before fuzzy_mult: an initialism
+/// or fuzzy pair whose raw similarity passed the floor enters the sum
+/// discounted by `fuzzy_mult` exactly once.
+fn field_score_with_floor(
+    field: &str,
+    query_tokens: &[String],
+    mult: f64,
+    scoring: &ResolvedScoring,
+    floor: f64,
+) -> f64 {
     if field.is_empty() {
         return 0.0;
     }
     let words = tokenize(field);
-    if words.is_empty() {
+    if words.is_empty() || query_tokens.is_empty() {
         return 0.0;
     }
-    let mut contributions: Vec<f64> = Vec::with_capacity(query_tokens.len());
-    for qt in query_tokens {
-        let best = words
-            .iter()
-            .map(|w| token_similarity(qt, w))
-            .fold(0.0f64, f64::max);
-        if best >= scoring.similarity_floor {
-            let raw = if best >= 1.0 {
-                1.0
-            } else {
-                best * scoring.fuzzy_mult
-            };
-            contributions.push(raw);
+    let mut pairs: Vec<f64> = Vec::new();
+    for (i, qt) in query_tokens.iter().enumerate() {
+        for (j, w) in words.iter().enumerate() {
+            let raw = token_similarity(qt, w);
+            if raw >= floor {
+                let discounted = if raw >= 1.0 {
+                    1.0
+                } else {
+                    raw * scoring.fuzzy_mult
+                };
+                let positional =
+                    discounted * scoring.position_penalty.powi((i as i32 - j as i32).abs());
+                pairs.push(positional);
+            }
         }
     }
-    contributions.sort_by(|a, b| b.total_cmp(a));
-    contributions
-        .into_iter()
-        .take(scoring.pair_cap_per_field)
-        .sum::<f64>()
-        * mult
+    if pairs.is_empty() {
+        return 0.0;
+    }
+    pairs.sort_by(|a, b| b.total_cmp(a));
+    // Greedy consuming: walk the sorted pair list; a pair is usable only if
+    // neither its query token nor its field word is already consumed.
+    let mut used_tokens = vec![false; query_tokens.len()];
+    let mut used_words = vec![false; words.len()];
+    let mut sum = 0.0f64;
+    let mut taken = 0usize;
+    // Re-walk WITH indices to enforce consumption (pairs carry their i/j).
+    let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, qt) in query_tokens.iter().enumerate() {
+        for (j, w) in words.iter().enumerate() {
+            let raw = token_pair_score(qt, w, scoring.fuzzy_mult);
+            // Floor gates the RAW similarity (before fuzzy discount):
+            // recompute the undiscounted value for the gate.
+            let raw_undiscounted = token_similarity(qt, w);
+            if raw_undiscounted >= floor {
+                let positional = raw * scoring.position_penalty.powi((i as i32 - j as i32).abs());
+                candidates.push((positional, i, j));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (score, i, j) in candidates {
+        if taken >= scoring.pair_cap_per_field {
+            break;
+        }
+        if used_tokens[i] || used_words[j] {
+            continue;
+        }
+        used_tokens[i] = true;
+        used_words[j] = true;
+        sum += score;
+        taken += 1;
+    }
+    sum * mult
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- pair-based matching (plan 2026-12-30 Step 2) ----
+
+    fn default_scoring() -> ResolvedScoring {
+        ScoringConfig::default().resolve()
+    }
+
+    #[test]
+    fn initialism_matches_in_order_at_fuzzy_scale() {
+        let s = default_scoring();
+        assert_eq!(
+            token_pair_score("fbk", "fubuki", s.fuzzy_mult),
+            0.9,
+            "fbk ⊑ fubuki letters-in-order → fuzzy_mult, applied once"
+        );
+        assert_eq!(
+            token_pair_score("fb", "fubuki", s.fuzzy_mult),
+            0.9,
+            "2-char initialism ok"
+        );
+        assert_eq!(
+            token_pair_score("f", "fubuki", s.fuzzy_mult),
+            damerau_ratio("f", "fubuki") * s.fuzzy_mult,
+            "1-char token does not initialism-match; distance ratio discounted"
+        );
+    }
+
+    #[test]
+    fn consuming_marks_words_once() {
+        let s = default_scoring();
+        // "feel feel" vs "feel good inc": only ONE feel word exists —
+        // the second query token must NOT reuse it (pairs go 1 each).
+        let one_feel = field_score("feel good inc", &["feel".into(), "feel".into()], 1.0, &s);
+        assert_eq!(one_feel, 1.0, "single word consumed once: one pair at 1.0");
+    }
+
+    #[test]
+    fn positional_order_decays_pair_score() {
+        let s = default_scoring();
+        // "inc good feel" vs "feel good inc": 3 consuming pairs, but only
+        // good↔good is positional (|i-j|=0); the other two are |i-j|=2.
+        let reversed = field_score(
+            "feel good inc",
+            &["inc".into(), "good".into(), "feel".into()],
+            1.0,
+            &s,
+        );
+        let expected = 1.0 + 2.0 * 0.85f64.powi(2);
+        assert!(
+            (reversed - expected).abs() < 1e-9,
+            "1·0.85⁰ + 2·0.85² = {expected}, got {reversed}"
+        );
+        // penalty 1.0 disables the positional decay: all three pairs at 1.0.
+        let s1 = ResolvedScoring {
+            position_penalty: 1.0,
+            ..s
+        };
+        let flat = field_score(
+            "feel good inc",
+            &["inc".into(), "good".into(), "feel".into()],
+            1.0,
+            &s1,
+        );
+        assert_eq!(flat, 3.0, "penalty 1.0 → exact triple scores 3.0");
+        // forward order stays exactly 3.0.
+        let forward = field_score(
+            "feel good inc",
+            &["feel".into(), "good".into(), "inc".into()],
+            1.0,
+            &s,
+        );
+        assert_eq!(forward, 3.0);
+    }
+
+    #[test]
+    fn distant_token_match_loses_to_positional() {
+        let s = default_scoring();
+        // "feel good inc" vs "free to feel": feel matches at |i-j|=2 only.
+        let far = field_score(
+            "free to feel",
+            &["feel".into(), "good".into(), "inc".into()],
+            1.0,
+            &s,
+        );
+        assert!(
+            far < 3.0,
+            "non-positional partial match must score below an exact triple: {far}"
+        );
+    }
+
+    #[test]
+    fn exact_triple_regression() {
+        let s = default_scoring();
+        let exact = field_score(
+            "feel good inc",
+            &["feel".into(), "good".into(), "inc".into()],
+            1.0,
+            &s,
+        );
+        assert_eq!(exact, 3.0, "positional exact triples still score 3.0");
+    }
 
     #[test]
     fn eastwod_eastwood_is_0_875() {
@@ -199,9 +382,11 @@ mod tests {
     fn fuzzy_title_uses_fuzzy_mult() {
         let s = scoring();
         let q = tokenize("clint eastwod");
-        // clint exact (1.0) + eastwod fuzzy (0.875 × 0.9) = 1.7875
+        // clint exact (1.0) + eastwod: its letters appear in order inside
+        // "eastwood" → initialism rule fires at 0.9 (subsequence beats the
+        // 0.875 Damerau; fuzzy_mult applied once) = 1.9
         let score = text_score("Clint Eastwood", "", "", &q, &s);
-        assert!((score - 1.7875).abs() < 1e-9, "got {score}");
+        assert!((score - 1.9).abs() < 1e-9, "got {score}");
     }
 
     #[test]

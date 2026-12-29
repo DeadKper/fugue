@@ -67,6 +67,20 @@ pub struct ScoringConfig {
     pub pair_cap_per_field: Option<usize>,
     #[serde(default)]
     pub max_weight: Option<f64>,
+    /// Decay on |query-token − field-word| distance inside a matched pair
+    /// (default 0.85). Distinct from `proximity_decay`, which decays
+    /// same-artist run adjacency in the merge layer.
+    #[serde(default)]
+    pub position_penalty: Option<f64>,
+    /// Minimum folded length for a query token to initialism-match a word
+    /// it is a letters-in-order subsequence of (default 2).
+    #[serde(default)]
+    pub initialism_min_chars: Option<usize>,
+    /// Stricter similarity floor for the artist field (default 0.85):
+    /// single-edit artist coincidences like `good`↔`god` (0.75) must not
+    /// count as artist matches.
+    #[serde(default)]
+    pub artist_floor: Option<f64>,
 }
 
 /// `ScoringConfig` with every default filled in. Built once at startup.
@@ -86,6 +100,9 @@ pub struct ResolvedScoring {
     pub token_score: f64,
     pub pair_cap_per_field: usize,
     pub max_weight: Option<f64>,
+    pub position_penalty: f64,
+    pub initialism_min_chars: usize,
+    pub artist_floor: f64,
 }
 
 impl ScoringConfig {
@@ -105,6 +122,9 @@ impl ScoringConfig {
             token_score: self.token_score.unwrap_or(1.0),
             pair_cap_per_field: self.pair_cap_per_field.unwrap_or(3),
             max_weight: self.max_weight,
+            position_penalty: self.position_penalty.unwrap_or(0.85),
+            initialism_min_chars: self.initialism_min_chars.unwrap_or(2),
+            artist_floor: self.artist_floor.unwrap_or(0.85),
         }
     }
 }
@@ -138,6 +158,8 @@ pub fn validate_scoring(scoring: &ResolvedScoring) -> Result<(), String> {
         ("title_mult", scoring.title_mult),
         ("artist_mult", scoring.artist_mult),
         ("album_mult", scoring.album_mult),
+        ("position_penalty", scoring.position_penalty),
+        ("artist_floor", scoring.artist_floor),
         ("proximity_decay", scoring.proximity_decay),
         ("cover_sink", scoring.cover_sink),
         ("cover_cap_fraction", scoring.cover_cap_fraction),
@@ -149,6 +171,12 @@ pub fn validate_scoring(scoring: &ResolvedScoring) -> Result<(), String> {
     }
     if scoring.pair_cap_per_field == 0 {
         return Err("[scoring].pair_cap_per_field must be >= 1".into());
+    }
+    if scoring.initialism_min_chars < 2 {
+        return Err(format!(
+            "[scoring].initialism_min_chars = {} must be >= 2",
+            scoring.initialism_min_chars
+        ));
     }
     if let Some(mw) = scoring.max_weight {
         if mw <= 0.0 {
