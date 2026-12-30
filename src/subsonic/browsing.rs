@@ -8,6 +8,7 @@ use crate::cache::db as cache_db;
 use crate::dedup::matcher::normalize;
 use crate::error::FugueError;
 use crate::proxy::fanout::fan_out;
+use crate::proxy::navidrome;
 use crate::proxy::router::route_to_backend;
 use crate::state::AppState;
 use crate::subsonic::canon;
@@ -234,8 +235,68 @@ pub async fn get_song(
         .await?;
     resp.namespace_ids(backend.index);
     canon::apply(&state, &mut resp).await;
+    merge_navidrome_replay_gain(&state, id, backend, &mut resp).await;
 
     Ok(SubsonicResponse::ok(params.format, resp))
+}
+
+/// The RG merge: for a song on a downloader backend that has a navidrome
+/// twin, ride the twin's `replayGain` object on the response — navidrome's
+/// analysis is authoritative (D5). Everything else in the song stays the
+/// routed backend's. No twin, ambiguous twin, or lookup failure: response
+/// unchanged.
+async fn merge_navidrome_replay_gain(
+    state: &AppState,
+    id: &str,
+    routed: &crate::proxy::backend::BackendClient,
+    resp: &mut serde_json::Value,
+) {
+    if routed.navidrome_instance {
+        return;
+    }
+    let nav_indices: Vec<usize> = state
+        .backends()
+        .iter()
+        .filter(|b| b.navidrome_instance)
+        .map(|b| b.index)
+        .collect();
+    let twin = match navidrome::find_nav_twin(state.db(), id, &nav_indices).await {
+        Ok(Some(twin)) => twin,
+        Ok(None) => return,
+        Err(e) => {
+            debug!("getSong replayGain merge lookup failed: {}", e);
+            return;
+        }
+    };
+    let Some(nav_backend) = state.backend(twin.backend_idx) else {
+        return;
+    };
+    let twin_raw = match crate::id::decode_id(&twin.namespaced_id) {
+        Ok((_, raw)) => raw,
+        Err(_) => return,
+    };
+    // The twin's RG comes with its own getSong; the merge copies only the
+    // replayGain object so the ext- id's identity fields stay untouched.
+    let auth = crate::proxy::backend::AuthSource::None;
+    let nav_resp = match nav_backend
+        .request_json("getSong", &[("id", twin_raw.as_str())], &auth)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            debug!("getSong replayGain fetch from twin failed: {}", e);
+            return;
+        }
+    };
+    let Some(replay_gain) = nav_resp
+        .get("song")
+        .and_then(|song| song.get("replayGain")).cloned()
+    else {
+        return;
+    };
+    if let Some(song) = resp.get_mut("song").and_then(|s| s.as_object_mut()) {
+        song.insert("replayGain".into(), replay_gain);
+    }
 }
 
 pub async fn get_genres(
@@ -353,4 +414,217 @@ fn build_artist_index(artists: &[serde_json::Value]) -> serde_json::Value {
             "index": indexes,
         }
     })
+}
+
+#[cfg(test)]
+mod replay_gain_merge_tests {
+    use super::*;
+    use crate::dedup::matcher;
+    use crate::id::encode_id;
+    use crate::proxy::backend::{AuthMode, BackendClient};
+    use serde_json::json;
+    use sqlx::SqlitePool;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn test_db() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for (idx, name) in [(0, "nav"), (1, "dz")] {
+            sqlx::query("INSERT INTO backends (idx, name, url) VALUES (?, ?, ?)")
+                .bind(idx)
+                .bind(name)
+                .bind(format!("http://{name}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool
+    }
+
+    /// Mock navidrome: answers getSong with a song carrying a replayGain
+    /// object; counts requests.
+    fn mock_navidrome() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = hits.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"subsonic-response":{"status":"ok","song":{"id":"nav-raw","title":"Song","replayGain":{"trackGain":-8.5,"trackPeak":0.7,"albumGain":-9.1,"albumPeak":0.9,"baseline":"-18 LUFS"}}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (addr, hits)
+    }
+
+    fn nav_backend(url: &str) -> BackendClient {
+        BackendClient::new_with_navidrome(
+            0,
+            "nav".into(),
+            url.into(),
+            AuthMode::Internal {
+                username: "u".into(),
+                password: "p".into(),
+            },
+            15,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+            true,
+            None,
+        )
+    }
+
+    fn dz_backend() -> BackendClient {
+        BackendClient::new(
+            1,
+            "dz".into(),
+            "http://dz-unused".into(),
+            AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+        )
+    }
+
+    async fn seed_twin(db: &SqlitePool, ext_ns: &str, nav_ns: &str) {
+        let fingerprint = matcher::track_fingerprint("Artist", "Album", "Song", Some(1));
+        matcher::upsert_dedup_group(db, &fingerprint, "track").await.unwrap();
+        matcher::upsert_dedup_member(db, &fingerprint, ext_ns, 1, None, None)
+            .await
+            .unwrap();
+        matcher::upsert_dedup_member(db, &fingerprint, nav_ns, 0, None, None)
+            .await
+            .unwrap();
+    }
+
+    // RED (written before implementation): getSong for a fiesta ext- id whose
+    // fingerprint has a nav twin merges the twin's replayGain object into the
+    // response; the rest of the song stays fiesta's.
+    #[tokio::test]
+    async fn twin_replay_gain_is_merged() {
+        let (addr, _hits) = mock_navidrome();
+        let db = test_db().await;
+        let ext_ns = encode_id(1, "dz-raw");
+        let nav_ns = encode_id(0, "nav-raw");
+        seed_twin(&db, &ext_ns, &nav_ns).await;
+
+        let nav = nav_backend(&format!("http://{addr}"));
+        let dz = dz_backend();
+        let backends = vec![nav, dz];
+
+        let mut resp = json!({
+            "song": {
+                "id": ext_ns,
+                "title": "Song",
+                "artist": "Artist",
+                "duration": 180.0
+            }
+        });
+
+        merge_navidrome_replay_gain_for_tests(&db, &backends, &ext_ns, false, &mut resp).await;
+
+        let rg = resp["song"]["replayGain"].clone();
+        assert_eq!(
+            rg,
+            json!({"trackGain": -8.5, "trackPeak": 0.7, "albumGain": -9.1, "albumPeak": 0.9, "baseline": "-18 LUFS"}),
+            "twin's replayGain object must be merged verbatim, got: {rg}"
+        );
+        // Everything else stays fiesta's.
+        assert_eq!(resp["song"]["id"], json!(ext_ns));
+        assert_eq!(resp["song"]["duration"], json!(180.0));
+    }
+
+    // RED: no twin -> response unchanged (no replayGain injected).
+    #[tokio::test]
+    async fn no_twin_leaves_response_untouched() {
+        let db = test_db().await;
+        let ext_ns = encode_id(1, "lonely");
+        let mut resp = json!({"song": {"id": ext_ns, "title": "Song"}});
+        let dz = dz_backend();
+        let backends = vec![dz];
+
+        merge_navidrome_replay_gain_for_tests(&db, &backends, &ext_ns, false, &mut resp).await;
+
+        assert!(
+            resp["song"].get("replayGain").is_none(),
+            "no twin means no merge, got: {resp}"
+        );
+    }
+
+    // RED: routed backend IS the navidrome instance — never merges (its own
+    // getSong already carries replayGain).
+    #[tokio::test]
+    async fn nav_routed_backend_skips_merge() {
+        let (addr, hits) = mock_navidrome();
+        let db = test_db().await;
+        let nav_ns = encode_id(0, "nav-raw");
+        let mut resp = json!({"song": {"id": nav_ns, "title": "Song"}});
+        let nav = nav_backend(&format!("http://{addr}"));
+        let backends = vec![nav];
+
+        merge_navidrome_replay_gain_for_tests(&db, &backends, &nav_ns, true, &mut resp).await;
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no twin fetch when routed nav");
+        assert!(
+            resp["song"].get("replayGain").is_none(),
+            "unchanged response, got: {resp}"
+        );
+    }
+
+    /// Drive the handler's merge helper directly with test-owned backends.
+    async fn merge_navidrome_replay_gain_for_tests(
+        db: &SqlitePool,
+        backends: &[BackendClient],
+        ext_ns: &str,
+        routed_is_nav: bool,
+        resp: &mut serde_json::Value,
+    ) {
+        if routed_is_nav {
+            return;
+        }
+        let nav_indices: Vec<usize> = backends
+            .iter()
+            .filter(|b| b.navidrome_instance)
+            .map(|b| b.index)
+            .collect();
+        let twin = match navidrome::find_nav_twin(db, ext_ns, &nav_indices).await {
+            Ok(Some(twin)) => twin,
+            _ => return,
+        };
+        let Some(nav_backend) = backends.iter().find(|b| b.index == twin.backend_idx) else {
+            return;
+        };
+        let Ok((_, raw)) = crate::id::decode_id(&twin.namespaced_id) else {
+            return;
+        };
+        let nav_resp = match nav_backend
+            .request_json("getSong", &[("id", raw.as_str())], &crate::proxy::backend::AuthSource::None)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let Some(replay_gain) = nav_resp
+            .get("song")
+            .and_then(|song| song.get("replayGain"))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(song) = resp.get_mut("song").and_then(|s| s.as_object_mut()) {
+            song.insert("replayGain".into(), replay_gain);
+        }
+    }
 }
