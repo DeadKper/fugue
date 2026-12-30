@@ -35,6 +35,11 @@ pub enum AuthSource {
     Client(ClientAuth),
     /// Sign with [auth.internal] service identity.
     Internal,
+    /// Sign with explicit credentials regardless of the backend's own
+    /// auth_mode. Used by the navidrome scan trigger: startScan must go out
+    /// with the dedicated admin env creds, never the backend's own user
+    /// (that account is a possibly-non-admin client account).
+    Override { username: String, password: String },
     /// No client context (legacy call sites). Passthrough backends error
     /// loudly here; Static backends fall back to their own creds.
     #[default]
@@ -170,14 +175,17 @@ impl BackendClient {
             Verbatim(String, String, String),
             Empty,
         }
-        let creds = match &self.auth_mode {
-            AuthMode::Static { username, password } => {
+        let creds = match (source, &self.auth_mode) {
+            (AuthSource::Override { username, password }, _) => {
                 Creds::Sign(username.clone(), password.clone())
             }
-            AuthMode::Internal { username, password } => {
+            (_, AuthMode::Static { username, password }) => {
                 Creds::Sign(username.clone(), password.clone())
             }
-            AuthMode::Passthrough => match source {
+            (_, AuthMode::Internal { username, password }) => {
+                Creds::Sign(username.clone(), password.clone())
+            }
+            (_, AuthMode::Passthrough) => match source {
                 AuthSource::Client(ClientAuth::Plain { username, password }) => {
                     Creds::Sign(username.clone(), password.clone())
                 }
@@ -487,5 +495,36 @@ mod token_forwarding_tests {
         let url = client.build_url("search3", &[], &AuthSource::Client(ClientAuth::ApiKey));
         // falls back to empty creds (loud error logged) — must NOT panic
         assert!(url.contains("u="));
+    }
+
+    // RED (written before implementation): the navidrome scan trigger signs
+    // startScan with the dedicated admin env creds, even when the backend's
+    // own auth_mode is internal/static — the backend's own user is a possibly
+    // non-admin client account and must never sign scans (D3).
+    #[test]
+    fn override_source_signs_with_explicit_creds_on_internal_backend() {
+        let client = BackendClient::new(
+            0,
+            "nav".into(),
+            "http://nav".into(),
+            AuthMode::Internal {
+                username: "fugue-internal".into(),
+                password: "internal-pw".into(),
+            },
+            15,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+        );
+        let url = client.build_url(
+            "startScan",
+            &[],
+            &AuthSource::Override {
+                username: "scan-admin".into(),
+                password: "scan-pw".into(),
+            },
+        );
+        assert!(url.contains("u=scan-admin"), "override user must sign: {url}");
+        assert!(!url.contains("fugue-internal"), "backend user must not sign: {url}");
     }
 }

@@ -67,7 +67,7 @@ async fn scan_and_refresh(db: &SqlitePool, backends: &[BackendClient]) {
             .request_json(
                 "startScan",
                 &[],
-                &AuthSource::Client(crate::proxy::backend::ClientAuth::Plain { username: user, password }),
+                &AuthSource::Override { username: user, password },
             )
             .await
         {
