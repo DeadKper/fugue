@@ -260,10 +260,9 @@ fn build_backends(config: &Config) -> Vec<BackendClient> {
         .iter()
         .enumerate()
         .map(|(i, bc)| {
-            // Admin creds were validated at startup; unwrap mirrors that.
-            let scan_admin = bc.navidrome_admin_creds().ok().filter(|(u, p)| {
-                !u.is_empty() || !p.is_empty()
-            });
+            // Admin creds were validated at startup; an Err here means the
+            // env vars disappeared since, so run unsignable (scan logs it).
+            let scan_admin = bc.navidrome_admin_creds().ok();
             BackendClient::new_with_navidrome(
                 i,
                 bc.name.clone(),
@@ -782,9 +781,7 @@ async fn check(config: Config) -> anyhow::Result<()> {
     info!("Checking {} backend(s)...", config.backends.len());
 
     for (i, bc) in config.backends.iter().enumerate() {
-        let scan_admin = bc.navidrome_admin_creds().ok().filter(|(u, p)| {
-            !u.is_empty() || !p.is_empty()
-        });
+        let scan_admin = bc.navidrome_admin_creds().ok();
         let client = BackendClient::new_with_navidrome(
             i,
             bc.name.clone(),
