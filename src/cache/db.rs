@@ -313,7 +313,9 @@ pub async fn search_cached(
     // Tracks: exclude hidden dedup members (keep best-scored only)
     let songs: Vec<(String,)> = sqlx::query_as(
         "SELECT data_json FROM tracks
-         WHERE title_norm LIKE ?
+         WHERE (title_norm LIKE ?
+         OR lower(artist) LIKE ?
+         OR lower(album) LIKE ?)
          AND id NOT IN (
            SELECT dm.namespaced_id FROM dedup_members dm
            JOIN dedup_groups dg ON dg.fingerprint = dm.fingerprint
@@ -327,6 +329,8 @@ pub async fn search_cached(
          )
          LIMIT ?",
     )
+    .bind(&pattern)
+    .bind(&pattern)
     .bind(&pattern)
     .bind(song_count as i64)
     .fetch_all(db)
@@ -711,4 +715,69 @@ pub async fn cache_stats(db: &SqlitePool) -> Result<(i64, i64, i64), FugueError>
         .fetch_one(db)
         .await?;
     Ok((artists.0, albums.0, tracks.0))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use sqlx::SqlitePool;
+
+    async fn test_db() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for (idx, name) in [(0, "nav"), (1, "dz")] {
+            sqlx::query("INSERT INTO backends (idx, name, url) VALUES (?, ?, ?)")
+                .bind(idx)
+                .bind(name)
+                .bind(format!("http://{name}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool
+    }
+
+    async fn seed(db: &SqlitePool, idx: usize, raw_id: &str, title: &str, artist: &str, album: &str) {
+        let namespaced = crate::id::encode_id(idx, raw_id);
+        upsert_track(
+            db,
+            &namespaced,
+            idx,
+            raw_id,
+            title,
+            Some(artist),
+            Some(album),
+            None,
+            Some(1),
+            Some(200),
+            Some(320),
+            Some("audio/flac"),
+            Some("flac"),
+            "{}",
+        )
+        .await
+        .unwrap();
+    }
+
+    // RED (written before implementation): searching by artist name must find
+    // that artist's tracks even when no track title contains the query —
+    // the live failure was 'skillet' returning 0 songs, short-circuiting
+    // search3 away from the fanout.
+    #[tokio::test]
+    async fn artist_query_matches_tracks_by_artist_and_album() {
+        let db = test_db().await;
+        seed(&db, 1, "t1", "Falling Inside the Black", "Skillet", "Comatose").await;
+        seed(&db, 1, "t2", "Whispers in the Dark", "Skillet", "Comatose").await;
+        seed(&db, 1, "t3", "Nights", "Frank Ocean", "Blonde").await;
+
+        let (_, _, songs) = search_cached(&db, "skillet", 0, 0, 20).await.unwrap();
+        assert_eq!(songs.len(), 2, "artist-name query must match the artist's tracks");
+
+        let (_, _, songs) = search_cached(&db, "comatose", 0, 0, 20).await.unwrap();
+        assert_eq!(songs.len(), 2, "album-name query must match tracks on that album");
+
+        // title matching still works
+        let (_, _, songs) = search_cached(&db, "falling", 0, 0, 20).await.unwrap();
+        assert_eq!(songs.len(), 1);
+    }
 }
