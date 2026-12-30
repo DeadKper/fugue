@@ -260,10 +260,14 @@ fn build_backends(config: &Config) -> Vec<BackendClient> {
         .iter()
         .enumerate()
         .map(|(i, bc)| {
-            // Scan admin creds ride the scan TARGETS (navidrome instances);
-            // they were validated at startup. An Err here means the env vars
-            // disappeared since, so run unsignable (scan logs it).
-            let scan_admin = if bc.is_scan_target() {
+            // Dedicated admin creds ride two kinds of backends: the scan
+            // TARGETS (navidrome instances) for startScan, and the PASSTHROUGH
+            // downloaders (fiesta) for cache-refresh auth — fiesta validates
+            // forwarded creds by pinging navidrome, so without them its catalog
+            // is never cached (every refresh call 401s) and the overlay can
+            // never form cross-backend dedup groups. Validated at startup; an
+            // Err here means the env vars disappeared since (scan logs it).
+            let scan_admin = if bc.is_scan_target() || bc.is_navidrome_instance() {
                 bc.navidrome_admin_creds().ok()
             } else {
                 None
@@ -786,7 +790,7 @@ async fn check(config: Config) -> anyhow::Result<()> {
     info!("Checking {} backend(s)...", config.backends.len());
 
     for (i, bc) in config.backends.iter().enumerate() {
-        let scan_admin = if bc.is_scan_target() {
+        let scan_admin = if bc.is_scan_target() || bc.is_navidrome_instance() {
             bc.navidrome_admin_creds().ok()
         } else {
             None

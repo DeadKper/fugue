@@ -77,11 +77,14 @@ pub struct BackendClient {
     /// The scan trigger fires on its completions; the overlay prefers a
     /// twin on the instance instead of its own bytes.
     pub navidrome_instance: bool,
-    /// Dedicated admin creds for navidrome `startScan`, resolved from the
-    /// environment at startup, attached to the scan targets (the navidrome
-    /// instances: non-downloader static/internal backends). Never the
-    /// backend's own user (that account is a possibly-non-admin client
-    /// account).
+    /// Dedicated admin creds (env `NAVIDROME_ADMIN_USER`/`_PASSWORD`),
+    /// resolved at startup, attached to two kinds of backends: the scan
+    /// TARGETS (navidrome instances — non-downloader static/internal) for
+    /// `startScan`, and the PASSTHROUGH downloaders (fiesta) for cache-refresh
+    /// auth — fiesta validates forwarded creds by pinging navidrome with
+    /// them, so any valid navidrome credentials let fugue cache its catalog.
+    /// Static/internal backends keep None (their own creds work). Never a
+    /// backend's own configured user for scans (D3).
     pub scan_admin: Option<(String, String)>,
     http: Client,
 }
@@ -91,6 +94,22 @@ impl BackendClient {
     /// backend that owns its own credentials (static/internal).
     pub fn is_scan_target(&self) -> bool {
         !self.navidrome_instance && !matches!(self.auth_mode, AuthMode::Passthrough)
+    }
+
+    /// Auth source for fugue's own background calls (cache refresh, health
+    /// probe, collection fingerprint). Internal-mode and static backends sign
+    /// with their own identity; passthrough backends have no user store
+    /// (fiesta validates forwarded creds by pinging navidrome), so they sign
+    /// with the dedicated admin creds — `AuthSource::None` (empty creds →
+    /// guaranteed 401) only when none were resolved.
+    pub fn refresh_auth(&self) -> AuthSource {
+        if !matches!(self.auth_mode, AuthMode::Passthrough) {
+            return AuthSource::Internal;
+        }
+        self.scan_admin
+            .clone()
+            .map(|(username, password)| AuthSource::Override { username, password })
+            .unwrap_or(AuthSource::None)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -535,5 +554,78 @@ mod token_forwarding_tests {
         );
         assert!(url.contains("u=scan-admin"), "override user must sign: {url}");
         assert!(!url.contains("fugue-internal"), "backend user must not sign: {url}");
+    }
+
+    // RED (written before implementation, fix round 4): refresh.rs signs every
+    // call AuthSource::Internal; for passthrough backends that resolves to
+    // Creds::Empty → 401, so fiesta catalogs were NEVER cached and the overlay
+    // could never form a cross-backend dedup group. refresh_auth() must map
+    // passthrough+creds → Override, passthrough w/o creds → None (loud),
+    // static/internal → Internal.
+    #[test]
+    fn refresh_auth_passthrough_with_creds_overrides() {
+        let client = BackendClient::new_with_navidrome(
+            1,
+            "fiesta-dz".into(),
+            "http://dz".into(),
+            AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+            true,
+            Some(("admin".into(), "pw".into())),
+        );
+        match client.refresh_auth() {
+            AuthSource::Override { username, password } => {
+                assert_eq!(username, "admin");
+                assert_eq!(password, "pw");
+            }
+            other => panic!("expected Override, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refresh_auth_passthrough_without_creds_is_none() {
+        let client = BackendClient::new_with_navidrome(
+            1,
+            "fiesta-dz".into(),
+            "http://dz".into(),
+            AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+            true,
+            None,
+        );
+        assert!(matches!(client.refresh_auth(), AuthSource::None));
+    }
+
+    #[test]
+    fn refresh_auth_static_and_internal_use_own_identity() {
+        let internal = BackendClient::new_with_navidrome(
+            0,
+            "nav".into(),
+            "http://nav".into(),
+            AuthMode::Internal {
+                username: "fugue-internal".into(),
+                password: "pw".into(),
+            },
+            15,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+            false,
+            None,
+        );
+        assert!(matches!(internal.refresh_auth(), AuthSource::Internal));
+
+        let mut static_backend = internal.clone();
+        static_backend.auth_mode = AuthMode::Static {
+            username: "own".into(),
+            password: "creds".into(),
+        };
+        assert!(matches!(static_backend.refresh_auth(), AuthSource::Internal));
     }
 }

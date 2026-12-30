@@ -7,7 +7,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::cache::db;
 use crate::id::encode_id;
-use crate::proxy::backend::{AuthSource, BackendClient};
+use crate::proxy::backend::BackendClient;
 use crate::subsonic::models::NamespaceIds;
 
 /// Spawn the background cache refresh task.
@@ -139,7 +139,7 @@ pub async fn refresh_backend(
             None => Vec::new(),
         };
         match backend
-            .request_json("getIndexes", &params, &AuthSource::Internal)
+            .request_json("getIndexes", &params, &backend.refresh_auth())
             .await
         {
             Ok(resp) => {
@@ -215,7 +215,7 @@ async fn check_new_albums(
         .request_json(
             "getAlbumList2",
             &[("type", "newest"), ("size", "1")],
-            &AuthSource::Internal,
+            &backend.refresh_auth(),
         )
         .await?;
 
@@ -272,7 +272,7 @@ async fn incremental_sync(
                     ("size", &size_str),
                     ("offset", &offset_str),
                 ],
-                &AuthSource::Internal,
+                &backend.refresh_auth(),
             )
             .await?;
 
@@ -309,7 +309,7 @@ async fn incremental_sync(
 
             // Fetch tracks for this new album
             match backend
-                .request_json("getAlbum", &[("id", original_id)], &AuthSource::Internal)
+                .request_json("getAlbum", &[("id", original_id)], &backend.refresh_auth())
                 .await
             {
                 Ok(resp) => {
@@ -345,7 +345,7 @@ async fn incremental_sync(
 
     // Store lastModified from getIndexes for next change detection
     if let Ok(resp) = backend
-        .request_json("getIndexes", &[], &AuthSource::Internal)
+        .request_json("getIndexes", &[], &backend.refresh_auth())
         .await
     {
         store_last_modified(db, backend, &resp).await?;
@@ -396,7 +396,7 @@ async fn full_sync(
                     ("size", &size_str),
                     ("offset", &offset_str),
                 ],
-                &AuthSource::Internal,
+                &backend.refresh_auth(),
             )
             .await?;
 
@@ -463,7 +463,7 @@ async fn full_sync(
             .request_json(
                 "getAlbum",
                 &[("id", original_album_id)],
-                &AuthSource::Internal,
+                &backend.refresh_auth(),
             )
             .await
         {
@@ -498,7 +498,7 @@ async fn full_sync(
 
     // Store lastModified for future change detection
     if let Ok(resp) = backend
-        .request_json("getIndexes", &[], &AuthSource::Internal)
+        .request_json("getIndexes", &[], &backend.refresh_auth())
         .await
     {
         store_last_modified(db, backend, &resp).await?;
@@ -518,7 +518,7 @@ async fn sync_artists(
     backend: &BackendClient,
 ) -> Result<(usize, HashSet<String>), Box<dyn std::error::Error>> {
     let artists_resp = backend
-        .request_json("getArtists", &[], &AuthSource::Internal)
+        .request_json("getArtists", &[], &backend.refresh_auth())
         .await?;
     let mut count = 0;
     let mut seen_ids = HashSet::new();
@@ -618,7 +618,7 @@ async fn refresh_by_index_fingerprint(
         .request_json(
             "getAlbumList2",
             &[("type", "newest"), ("size", "1")],
-            &AuthSource::Internal,
+            &backend.refresh_auth(),
         )
         .await?;
     let created = newest
@@ -761,7 +761,7 @@ fn epoch_now_str() -> String {
 /// Bandcamp has no `indexes.lastModified`, and this is small enough to poll.
 async fn collection_fingerprint(backend: &BackendClient) -> Result<String, String> {
     let artists = backend
-        .request_json("getArtists", &[], &AuthSource::Internal)
+        .request_json("getArtists", &[], &backend.refresh_auth())
         .await
         .map_err(|e| e.to_string())?;
     let (artist_count, album_count) = artist_totals(&artists).unwrap_or((0, 0));
@@ -769,7 +769,7 @@ async fn collection_fingerprint(backend: &BackendClient) -> Result<String, Strin
         .request_json(
             "getAlbumList2",
             &[("type", "newest"), ("size", "1")],
-            &AuthSource::Internal,
+            &backend.refresh_auth(),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -854,4 +854,114 @@ fn album_with_year(album: Option<&Value>) -> Option<Value> {
         }
     }
     Some(album)
+}
+
+#[cfg(test)]
+mod refresh_auth_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    /// Mock fiesta-compatible backend: records every request line, serves a
+    /// minimal but complete navidrome-style catalog so a full sync caches it.
+    fn mock_catalog_backend() -> (std::net::SocketAddr, Arc<StdMutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let requests_server = requests.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(line) = req.lines().next() {
+                    requests_server.lock().unwrap().push(line.to_string());
+                }
+                // Answers keyed on the endpoint in the request line.
+                let body = if req.contains("/rest/getIndexes") {
+                    r#"{"subsonic-response":{"status":"ok","indexes":{"lastModified":1700000000000,"index":[{"name":"A","artist":[{"id":"a1","name":"Artist","albumCount":1}]}]}}}"#
+                } else if req.contains("/rest/getArtists") {
+                    r#"{"subsonic-response":{"status":"ok","artists":{"index":[{"name":"A","artist":[{"id":"a1","name":"Artist","albumCount":1}]}]}}}"#
+                } else if req.contains("/rest/getAlbumList2") {
+                    r#"{"subsonic-response":{"status":"ok","albumList2":{"album":[{"id":"al1","name":"Album","artist":"Artist","artistId":"a1","songCount":1,"duration":180,"created":"2026-01-01T00:00:00Z"}]}}}"#
+                } else if req.contains("/rest/getAlbum") {
+                    r#"{"subsonic-response":{"status":"ok","album":{"id":"al1","name":"Album","artist":"Artist","artistId":"a1","song":[{"id":"s1","title":"Song","album":"Album","artist":"Artist","track":1,"duration":180,"bitRate":320,"suffix":"mp3","contentType":"audio/mpeg"}]}}}"#
+                } else {
+                    r#"{"subsonic-response":{"status":"ok"}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (addr, requests)
+    }
+
+    /// Passthrough downloader with dedicated admin creds (the fix-round-4
+    /// wiring).
+    fn fiesta_client(url: &str) -> BackendClient {
+        BackendClient::new_with_navidrome(
+            1,
+            "fiesta-dz".into(),
+            url.into(),
+            crate::proxy::backend::AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+            true,
+            Some(("refresh-admin".into(), "refresh-pw".into())),
+        )
+    }
+
+    async fn test_db() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO backends (idx, name, url) VALUES (1, 'fiesta-dz', 'http://fiesta')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    // RED (written before implementation, fix round 4): the live probe showed
+    // refresh 401s on passthrough by design (AuthSource::Internal resolves to
+    // Creds::Empty), so fiesta catalogs were NEVER cached — `tracks`/
+    // `dedup_members` held only backend-0 rows and find_nav_twin could never
+    // form a cross-backend group. A passthrough refresh must sign with the
+    // dedicated admin creds and actually cache the catalog.
+    #[tokio::test]
+    async fn passthrough_refresh_signs_with_admin_creds_and_caches_catalog() {
+        let (addr, requests) = mock_catalog_backend();
+        let db = test_db().await;
+        let fiesta = fiesta_client(&format!("http://{addr}"));
+
+        refresh_backend(&db, &fiesta, true).await.expect("passthrough refresh must succeed with admin creds");
+
+        let seen = requests.lock().unwrap().clone();
+        let get_indexes = seen
+            .iter()
+            .find(|line| line.contains("/rest/getIndexes"))
+            .expect("getIndexes must reach the backend (no 401)");
+        assert!(
+            get_indexes.contains("u=refresh-admin"),
+            "passthrough refresh must sign with the admin user, got: {get_indexes}"
+        );
+        assert!(
+            !get_indexes.contains("u=&"),
+            "empty creds must never go out, got: {get_indexes}"
+        );
+
+        // The real point: the fiesta catalog is now in the cache.
+        let track_count: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM tracks WHERE backend_idx = 1")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(track_count.0, 1, "fiesta track must be cached, not skipped");
+    }
 }
