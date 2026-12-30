@@ -504,9 +504,7 @@ impl Config {
                     ));
                 }
             }
-            if let Err(msg) = bc.navidrome_admin_creds() {
-                return Err(msg);
-            }
+            bc.navidrome_admin_creds()?;
         }
         Ok(())
     }

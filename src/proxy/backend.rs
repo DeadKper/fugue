@@ -79,6 +79,7 @@ pub struct BackendClient {
 }
 
 impl BackendClient {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         index: usize,
         name: String,
@@ -104,6 +105,8 @@ impl BackendClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Navidrome-aware constructor: the standard one delegates here with the
+    /// overlay fields off.
     pub fn new_with_navidrome(
         index: usize,
         name: String,
