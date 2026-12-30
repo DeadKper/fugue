@@ -244,6 +244,64 @@ pub struct BackendConfig {
     /// a flat `boost/rrf_k` additive term). Set 0 to disable.
     #[serde(default)]
     pub search_boost: Option<f64>,
+    /// This backend is the Navidrome instance that catalogs fiesta downloads:
+    /// after a download completes through any other backend, fugue fires a
+    /// debounced `startScan` here (using dedicated admin creds from the
+    /// `NAVIDROME_ADMIN_USER` / `NAVIDROME_ADMIN_PASSWORD` environment
+    /// variables, never the backend's own user), prefers a matched twin on
+    /// this backend at playback, and merges its `replayGain` into `getSong`.
+    #[serde(default)]
+    pub navidrome_instance: Option<bool>,
+}
+
+impl BackendConfig {
+    pub fn is_navidrome_instance(&self) -> bool {
+        self.navidrome_instance.unwrap_or(false)
+    }
+
+    /// Dedicated admin creds for navidrome scans, read straight from the
+    /// environment (compose maps them from the stack .env; index-fragile
+    /// `FUGUE_BACKENDS_x_` overrides would be unusable here).
+    pub fn navidrome_admin_creds(&self) -> Result<(String, String), String> {
+        let user = env_nonempty(ADMIN_USER_ENV);
+        let password = env_nonempty(ADMIN_PASSWORD_ENV);
+        check_navidrome_admin_creds(&self.name, self.is_navidrome_instance(), user, password)
+    }
+}
+
+const ADMIN_USER_ENV: &str = "NAVIDROME_ADMIN_USER";
+const ADMIN_PASSWORD_ENV: &str = "NAVIDROME_ADMIN_PASSWORD";
+
+fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Validation rule for the navidrome scan credentials, split out of the env
+/// read so it can be exercised without mutating process state.
+pub fn check_navidrome_admin_creds(
+    backend_name: &str,
+    navidrome_instance: bool,
+    user: Option<String>,
+    password: Option<String>,
+) -> Result<(String, String), String> {
+    if !navidrome_instance {
+        return Ok((String::new(), String::new()));
+    }
+    let mut missing = Vec::new();
+    if user.is_none() {
+        missing.push(ADMIN_USER_ENV);
+    }
+    if password.is_none() {
+        missing.push(ADMIN_PASSWORD_ENV);
+    }
+    match (user, password) {
+        (Some(u), Some(p)) => Ok((u, p)),
+        _ => Err(format!(
+            "backend '{}' has navidrome_instance = true but the scan admin credentials are missing from the environment: set {}",
+            backend_name,
+            missing.join(" and ")
+        )),
+    }
 }
 
 impl BackendConfig {
@@ -445,6 +503,9 @@ impl Config {
                         bc.name, other
                     ));
                 }
+            }
+            if let Err(msg) = bc.navidrome_admin_creds() {
+                return Err(msg);
             }
         }
         Ok(())
@@ -661,6 +722,82 @@ not_a_real_key = 1
             dz.sort_expectation().unwrap(),
             SortExpectation::Relevance
         ));
+    }
+
+    // RED (written before implementation): navidrome_instance = true requires
+    // both scan admin env vars; unset or absent defaults to false and needs
+    // neither.
+    #[test]
+    fn navidrome_instance_defaults_false_without_env_vars() {
+        let config = base_config("", "[auth]\n[auth.relay]\nurl = 'http://x'");
+        assert!(!config.backends[0].is_navidrome_instance());
+        assert_eq!(config.validate_auth(), Ok(()));
+    }
+
+    #[test]
+    fn navidrome_instance_false_also_valid_without_env_vars() {
+        let config = base_config(
+            "navidrome_instance = false",
+            "[auth]\n[auth.relay]\nurl = 'http://x'",
+        );
+        assert!(!config.backends[0].is_navidrome_instance());
+        assert_eq!(config.validate_auth(), Ok(()));
+    }
+
+    #[test]
+    fn navidrome_instance_missing_both_env_vars_names_them() {
+        // Hermetic: whatever the dev shell exports must not leak into this test.
+        let saved_user = std::env::var(ADMIN_USER_ENV).ok();
+        let saved_pass = std::env::var(ADMIN_PASSWORD_ENV).ok();
+        std::env::remove_var(ADMIN_USER_ENV);
+        std::env::remove_var(ADMIN_PASSWORD_ENV);
+        let config = base_config(
+            "navidrome_instance = true",
+            "[auth]\n[auth.relay]\nurl = 'http://x'",
+        );
+        let msg = config.validate_auth().unwrap_err();
+        if let Some(u) = saved_user {
+            std::env::set_var(ADMIN_USER_ENV, u);
+        }
+        if let Some(p) = saved_pass {
+            std::env::set_var(ADMIN_PASSWORD_ENV, p);
+        }
+        assert!(msg.contains("NAVIDROME_ADMIN_USER"), "got: {msg}");
+        assert!(msg.contains("NAVIDROME_ADMIN_PASSWORD"), "got: {msg}");
+        assert!(msg.contains("'nav'"), "must name the backend, got: {msg}");
+    }
+
+    #[test]
+    fn navidrome_instance_missing_one_env_var_names_only_it() {
+        // Only the missing var is named; the present one is consumed.
+        let msg = check_navidrome_admin_creds("nav", true, Some("u".into()), None).unwrap_err();
+        assert!(msg.contains("NAVIDROME_ADMIN_PASSWORD"), "got: {msg}");
+        assert!(!msg.contains("NAVIDROME_ADMIN_USER"), "got: {msg}");
+    }
+
+    #[test]
+    fn navidrome_instance_with_both_creds_is_valid() {
+        let creds = check_navidrome_admin_creds(
+            "nav",
+            true,
+            Some("u".into()),
+            Some("p".into()),
+        )
+        .unwrap();
+        assert_eq!(creds, ("u".into(), "p".into()));
+    }
+
+    #[test]
+    fn blank_env_var_counts_as_missing() {
+        // env_nonempty filters blanks before the rule sees them; a blank var
+        // must be treated as unset, not as a credential.
+        let user = env_nonempty_like("  ");
+        let msg = check_navidrome_admin_creds("nav", true, user, Some("p".into())).unwrap_err();
+        assert!(msg.contains("NAVIDROME_ADMIN_USER"), "got: {msg}");
+    }
+
+    fn env_nonempty_like(value: &str) -> Option<String> {
+        Some(value.to_string()).filter(|v| !v.trim().is_empty())
     }
 
     #[test]

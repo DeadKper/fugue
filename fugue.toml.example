@@ -45,6 +45,14 @@ name = "local"
 url = "http://localhost:4533"
 weight = 10  # Higher weight = preferred for dedup
 
+# The Navidrome instance that catalogs downloader-backend files:
+# navidrome_instance = true
+#   After a download completes through another backend, fugue fires a
+#   debounced startScan here, prefers a matched twin on this backend at
+#   playback, and merges its replayGain into getSong responses.
+#   Scan credentials come from the environment (never toml):
+#     NAVIDROME_ADMIN_USER / NAVIDROME_ADMIN_PASSWORD (required when set)
+
 # auth_mode = "static" backends keep their own credentials:
 # [[backends]]
 # name = "friend1"
