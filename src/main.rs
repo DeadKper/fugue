@@ -232,26 +232,73 @@ async fn init_db(config: &Config) -> anyhow::Result<sqlx::SqlitePool> {
     Ok(pool)
 }
 
-fn backend_auth_mode(config: &Config, bc: &BackendConfig) -> proxy::backend::AuthMode {
+fn backend_auth_mode(_config: &Config, bc: &BackendConfig) -> proxy::backend::AuthMode {
     let mode = bc.auth_mode.as_deref().unwrap_or("passthrough");
     match mode {
-        "static" => proxy::backend::AuthMode::Static {
-            username: bc.username.clone().unwrap_or_default(),
-            password: bc.password.clone().unwrap_or_default(),
-        },
-        "internal" => {
-            let internal = config
-                .auth
-                .internal
-                .as_ref()
-                .expect("validated: internal backends require [auth.internal]");
-            proxy::backend::AuthMode::Internal {
-                username: internal.username.clone(),
-                password: internal.password.clone(),
+        "static" => {
+            let username = bc.username.clone().unwrap_or_default();
+            let password = bc.password.clone().unwrap_or_default();
+            if username.trim().is_empty() && password.trim().is_empty() {
+                // static with no toml creds = sign with the env admin identity
+                // (the navidrome instance owner). validate_auth enforced the
+                // env vars at startup; an Err here means they disappeared.
+                let (user, password) = bc.navidrome_admin_creds().expect(
+                    "validated: static backends without toml creds require the navidrome admin env creds",
+                );
+                proxy::backend::AuthMode::Static {
+                    username: user,
+                    password,
+                }
+            } else {
+                proxy::backend::AuthMode::Static { username, password }
             }
         }
         _ => proxy::backend::AuthMode::Passthrough,
     }
+}
+
+/// Startup provisioning check (scope cap: one getUser on ONE scan target —
+/// no user creation, ever; the admin user is created in the navidrome UI).
+/// Verifies the env admin identity works on a fresh navidrome so the failure
+/// surfaces as one loud actionable log at boot instead of at every scan /
+/// refresh / overlay call. Continues degraded: scan/refresh/overlay will
+/// fail until the user exists.
+fn verify_admin_identity(config: &Config, backends: &[BackendClient]) {
+    let Some((bc, client)) = config
+        .backends
+        .iter()
+        .zip(backends)
+        .find(|(bc, _)| bc.is_scan_target())
+    else {
+        return;
+    };
+    let (user, password) = match bc.navidrome_admin_creds() {
+        Ok(creds) => creds,
+        Err(msg) => {
+            // navidrome_admin_creds names the exact missing env vars.
+            error!("{msg} — scan, cache refresh and the overlay need the navidrome admin identity; set the env vars and restart fugue");
+            return;
+        }
+    };
+    let name = bc.name.clone();
+    let client = client.clone();
+    tokio::spawn(async move {
+        let source = proxy::backend::AuthSource::Override {
+            username: user.clone(),
+            password,
+        };
+        match client
+            .request_json("getUser", &[("username", user.as_str())], &source)
+            .await
+        {
+            Ok(_) => info!(
+                "navidrome admin identity '{user}' verified on backend '{name}' (getUser ok)"
+            ),
+            Err(e) => error!(
+                "navidrome admin identity '{user}' FAILED on backend '{name}': {e} — scan, cache refresh and the overlay will fail until the admin user exists. Create the admin user in the navidrome UI (fugue never creates users), then restart fugue"
+            ),
+        }
+    });
 }
 
 fn build_backends(config: &Config) -> Vec<BackendClient> {
@@ -357,6 +404,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             info!("  {ticket}");
         });
     }
+
+    // Startup provisioning check: verify the env admin identity on a scan
+    // target (one getUser, log once, continue degraded — no user creation).
+    verify_admin_identity(&config, &backends);
 
     // Spawn background health probes (every 30s)
     health::probe::spawn_health_probe(health_registry, backends.clone(), 30);
@@ -816,4 +867,87 @@ async fn check(config: Config) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod auth_mode_tests {
+    use super::*;
+    use figment::{providers::{Format, Toml}, Figment};
+
+    /// Serializes tests that read or mutate the scan-admin env vars (same
+    /// rationale as the config.rs ENV_LOCK — one shared lock).
+    use config::tests::ENV_LOCK;
+
+    fn config_with_backend(backends_toml: &str) -> Config {
+        let raw = format!(
+            r#"
+[server]
+host = "127.0.0.1"
+port = 4533
+[auth]
+[auth.relay]
+url = "http://navidrome:4533"
+{backends_toml}
+"#
+        );
+        Figment::new().merge(Toml::string(&raw)).extract().unwrap()
+    }
+
+    // RED (task 8): static with EMPTY toml creds falls back to the env admin
+    // identity (the navidrome instance owner) — no fugue-owned identity.
+    #[test]
+    fn static_empty_creds_resolve_env_admin_creds() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        let saved_user = std::env::var("NAVIDROME_ADMIN_USER").ok();
+        let saved_pass = std::env::var("NAVIDROME_ADMIN_PASSWORD").ok();
+        std::env::set_var("NAVIDROME_ADMIN_USER", "env-admin");
+        std::env::set_var("NAVIDROME_ADMIN_PASSWORD", "env-pw");
+        let config = config_with_backend(
+            r#"[[backends]]
+name = "nav"
+url = "http://navidrome:4533"
+auth_mode = "static"
+"#,
+        );
+        let mode = backend_auth_mode(&config, &config.backends[0]);
+        if let Some(u) = saved_user {
+            std::env::set_var("NAVIDROME_ADMIN_USER", u);
+        } else {
+            std::env::remove_var("NAVIDROME_ADMIN_USER");
+        }
+        if let Some(p) = saved_pass {
+            std::env::set_var("NAVIDROME_ADMIN_PASSWORD", p);
+        } else {
+            std::env::remove_var("NAVIDROME_ADMIN_PASSWORD");
+        }
+        match mode {
+            proxy::backend::AuthMode::Static { username, password } => {
+                assert_eq!(username, "env-admin");
+                assert_eq!(password, "env-pw");
+            }
+            other => panic!("expected Static with env creds, got {other:?}"),
+        }
+    }
+
+    // Static backends with their own creds keep them — the env fallback only
+    // applies to the empty shorthand.
+    #[test]
+    fn static_with_own_creds_keeps_them() {
+        let config = config_with_backend(
+            r#"[[backends]]
+name = "bc"
+url = "https://bandcamp.com/api/subsonic"
+auth_mode = "static"
+username = "own-user"
+password = "own-pw"
+"#,
+        );
+        match backend_auth_mode(&config, &config.backends[0]) {
+            proxy::backend::AuthMode::Static { username, password } => {
+                assert_eq!(username, "own-user");
+                assert_eq!(password, "own-pw");
+            }
+            other => panic!("expected Static with own creds, got {other:?}"),
+        }
+    }
 }

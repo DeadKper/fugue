@@ -224,8 +224,9 @@ pub struct BackendConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     /// `passthrough` (default): relay the client's own credentials to this
-    /// backend per request. `static`: sign with the backend's own creds.
-    /// `internal`: sign with the shared [auth.internal] service identity.
+    /// backend per request. `static`: sign with the backend's own creds; a
+    /// static backend with EMPTY creds signs with the env admin identity
+    /// (`NAVIDROME_ADMIN_USER`/`_PASSWORD`, the navidrome instance owner).
     #[serde(default)]
     pub auth_mode: Option<String>,
     #[serde(default)]
@@ -247,7 +248,7 @@ pub struct BackendConfig {
     /// This backend is a DOWNLOADER whose files get scanned into the
     /// navidrome instance(s): when a download completes through it, fugue
     /// fires a debounced `startScan` against every non-downloader backend
-    /// with its own credentials (static/internal — those are the navidrome
+    /// with its own credentials (static — those are the navidrome
     /// instances; passthrough fiestas are excluded). The scan uses dedicated
     /// admin creds from the `NAVIDROME_ADMIN_USER` /
     /// `NAVIDROME_ADMIN_PASSWORD` environment variables, never the backend's
@@ -263,8 +264,9 @@ impl BackendConfig {
     }
 
     /// A scan target: the navidrome instance itself — any backend that is
-    /// NOT a downloader and owns its own credentials (static/internal).
-    /// Passthrough fiestas are downloaders, not instances.
+    /// NOT a downloader and owns its own credentials (static, with own creds
+    /// or the env-admin fallback). Passthrough fiestas are downloaders, not
+    /// instances.
     pub fn is_scan_target(&self) -> bool {
         !self.is_navidrome_instance()
             && self.auth_mode.as_deref().unwrap_or("passthrough") != "passthrough"
@@ -286,6 +288,14 @@ impl BackendConfig {
 
 const ADMIN_USER_ENV: &str = "NAVIDROME_ADMIN_USER";
 const ADMIN_PASSWORD_ENV: &str = "NAVIDROME_ADMIN_PASSWORD";
+
+/// Both static credential fields absent or blank: the static-empty shorthand
+/// that signs with the env admin identity (see `auth_mode` docs). A blank
+/// string counts as missing, same rule as `env_nonempty`.
+fn static_creds_empty(bc: &BackendConfig) -> bool {
+    bc.username.as_deref().is_none_or(|u| u.trim().is_empty())
+        && bc.password.as_deref().is_none_or(|p| p.trim().is_empty())
+}
 
 fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
@@ -356,10 +366,6 @@ pub struct AuthConfig {
     /// backend is passthrough). Usually the navidrome URL.
     #[serde(default)]
     pub relay: Option<RelayConfig>,
-    /// Shared service identity for internal callers (cache refresh, health
-    /// probe, `fugue check`).
-    #[serde(default)]
-    pub internal: Option<UserCredential>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -475,16 +481,17 @@ impl Config {
     }
 
     /// Validate auth-related invariants. Called after load (and in tests).
-    /// Passthrough backends need a relay URL; static backends need creds;
-    /// internal backends need [auth.internal]; unknown modes are errors.
+    /// Passthrough backends need a relay URL; static backends need creds OR
+    /// the env admin identity (static-empty = sign with the env admin);
+    /// auth_mode internal is retired; unknown modes are errors.
     /// Scan overlay: a downloader (navidrome_instance = true) requires both a
-    /// scan target (non-downloader static/internal backend) and the env
-    /// admin creds on every target.
+    /// scan target (non-downloader static backend) and the env admin creds on
+    /// every target.
     pub fn validate_auth(&self) -> Result<(), String> {
         let any_downloader = self.backends.iter().any(|b| b.is_navidrome_instance());
         if any_downloader && !self.backends.iter().any(|b| b.is_scan_target()) {
             return Err(
-                "a backend has navidrome_instance = true (downloader) but no scan target exists: add a non-downloader backend with auth_mode = static or internal (the navidrome instance)".into(),
+                "a backend has navidrome_instance = true (downloader) but no scan target exists: add a non-downloader backend with auth_mode = static (the navidrome instance)".into(),
             );
         }
         let relay_configured = self.auth.relay.as_ref().is_some_and(|r| !r.url.is_empty());
@@ -506,7 +513,14 @@ impl Config {
                     }
                 }
                 "static" => {
-                    if bc.username.is_none() || bc.password.is_none() {
+                    if static_creds_empty(bc) {
+                        // static with no toml creds = sign with the env admin
+                        // identity (the navidrome instance owner); error
+                        // loudly when the env vars are missing.
+                        let user = env_nonempty(ADMIN_USER_ENV);
+                        let password = env_nonempty(ADMIN_PASSWORD_ENV);
+                        check_navidrome_admin_creds(&bc.name, true, user, password)?;
+                    } else if bc.username.is_none() || bc.password.is_none() {
                         return Err(format!(
                             "backend '{}' has auth_mode=static but is missing username or password",
                             bc.name
@@ -514,19 +528,14 @@ impl Config {
                     }
                 }
                 "internal" => {
-                    let internal = self.auth.internal.as_ref();
-                    let ok =
-                        internal.is_some_and(|i| !i.username.is_empty() && !i.password.is_empty());
-                    if !ok {
-                        return Err(format!(
-                            "backend '{}' has auth_mode=internal but [auth.internal] username/password is missing",
-                            bc.name
-                        ));
-                    }
+                    return Err(format!(
+                        "backend '{}' has auth_mode internal removed; use static (env admin creds)",
+                        bc.name
+                    ));
                 }
                 other => {
                     return Err(format!(
-                        "backend '{}' has unknown auth_mode '{}' (expected passthrough | static | internal)",
+                        "backend '{}' has unknown auth_mode '{}' (expected passthrough | static)",
                         bc.name, other
                     ));
                 }
@@ -545,7 +554,7 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn base_config(backends_toml: &str, auth_toml: &str) -> Config {
@@ -604,17 +613,10 @@ url = "http://navidrome:4533"
         );
     }
 
+    // RED (task 8): auth_mode internal is retired — [auth.internal] no longer
+    // exists; the mode must error with the migration hint.
     #[test]
-    fn static_requires_creds() {
-        let config = base_config(r#"auth_mode = "static""#, "[auth]\n");
-        assert_eq!(
-            config.validate_auth(),
-            Err("backend 'nav' has auth_mode=static but is missing username or password".into()),
-        );
-    }
-
-    #[test]
-    fn internal_requires_auth_internal() {
+    fn internal_mode_errors() {
         let config = base_config(
             r#"auth_mode = "internal""#,
             r#"[auth]
@@ -623,21 +625,67 @@ url = "http://navidrome:4533"
 "#,
         );
         let msg = config.validate_auth().unwrap_err();
-        assert!(msg.contains("[auth.internal]"), "got: {msg}");
+        assert!(msg.contains("internal"), "got: {msg}");
+        assert!(msg.contains("static"), "must point at the replacement, got: {msg}");
     }
 
+    // RED (task 8): static with EMPTY toml creds = sign with the env admin
+    // identity (the navidrome instance owner). Valid when the env vars resolve.
     #[test]
-    fn internal_with_auth_internal_is_valid() {
+    fn static_empty_creds_resolve_env_admin() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        let saved_user = std::env::var(ADMIN_USER_ENV).ok();
+        let saved_pass = std::env::var(ADMIN_PASSWORD_ENV).ok();
+        std::env::set_var(ADMIN_USER_ENV, "env-admin");
+        std::env::set_var(ADMIN_PASSWORD_ENV, "env-pw");
+        let config = base_config(r#"auth_mode = "static""#, "[auth]\n");
+        let result = config.validate_auth();
+        if let Some(u) = saved_user {
+            std::env::set_var(ADMIN_USER_ENV, u);
+        } else {
+            std::env::remove_var(ADMIN_USER_ENV);
+        }
+        if let Some(p) = saved_pass {
+            std::env::set_var(ADMIN_PASSWORD_ENV, p);
+        } else {
+            std::env::remove_var(ADMIN_PASSWORD_ENV);
+        }
+        assert_eq!(result, Ok(()));
+    }
+
+    // RED (task 8): static with EMPTY creds and NO env vars must error loudly
+    // naming the env vars — the backend would have nothing to sign with.
+    #[test]
+    fn static_empty_creds_without_env_names_env_vars() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        let saved_user = std::env::var(ADMIN_USER_ENV).ok();
+        let saved_pass = std::env::var(ADMIN_PASSWORD_ENV).ok();
+        std::env::remove_var(ADMIN_USER_ENV);
+        std::env::remove_var(ADMIN_PASSWORD_ENV);
+        let config = base_config(r#"auth_mode = "static""#, "[auth]\n");
+        let msg = config.validate_auth().unwrap_err();
+        if let Some(u) = saved_user {
+            std::env::set_var(ADMIN_USER_ENV, u);
+        }
+        if let Some(p) = saved_pass {
+            std::env::set_var(ADMIN_PASSWORD_ENV, p);
+        }
+        assert!(msg.contains("NAVIDROME_ADMIN_USER"), "got: {msg}");
+        assert!(msg.contains("NAVIDROME_ADMIN_PASSWORD"), "got: {msg}");
+        assert!(msg.contains("'nav'"), "must name the backend, got: {msg}");
+    }
+
+    // Partial static creds are still a misconfiguration: exactly one field
+    // present can neither sign alone nor fall back to the env identity.
+    #[test]
+    fn static_partial_creds_still_error() {
         let config = base_config(
-            r#"auth_mode = "internal""#,
-            r#"[auth]
-[auth.relay]
-url = "http://navidrome:4533"
-[auth.internal]
-username = "fugue-internal"
-password = "svc""#,
+            r#"auth_mode = "static"
+username = "bob""#,
+            "[auth]\n",
         );
-        assert_eq!(config.validate_auth(), Ok(()));
+        let msg = config.validate_auth().unwrap_err();
+        assert!(msg.contains("missing username or password"), "got: {msg}");
     }
 
     #[test]
@@ -651,6 +699,7 @@ url = "http://navidrome:4533"
         );
         let msg = config.validate_auth().unwrap_err();
         assert!(msg.contains("unknown auth_mode 'magic'"), "got: {msg}");
+        assert!(msg.contains("static"), "expected-modes hint must not mention retired modes, got: {msg}");
     }
 
     #[test]
@@ -757,9 +806,9 @@ not_a_real_key = 1
     }
 
     // RED (written before implementation, fix round 2): the knob marks
-    // DOWNLOADERS; the scan TARGETS (non-knob static/internal backends) must
+    // DOWNLOADERS; the scan TARGETS (non-knob static backends) must
     // carry the env creds whenever a downloader exists. A downloader with no
-    // static/internal backend has no target — also invalid.
+    // static backend has no target — also invalid.
 
     fn overlay_config(backends_toml: &str) -> Config {
         let raw = format!(
@@ -779,11 +828,17 @@ url = "http://navidrome:4533"
     /// Serializes tests that read or mutate the scan-admin env vars: cargo
     /// runs tests in parallel and std::env is process-global, so an env-
     /// setting test racing an env-expecting-unset test flips results.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Shared with main.rs's auth_mode tests (one lock for the whole binary).
+    pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn knob_without_env_vars_fails_on_scan_target() {
         let _env_guard = ENV_LOCK.lock().unwrap();
+        // Hermetic: whatever the dev shell exports must not leak into this test.
+        let saved_user = std::env::var(ADMIN_USER_ENV).ok();
+        let saved_pass = std::env::var(ADMIN_PASSWORD_ENV).ok();
+        std::env::remove_var(ADMIN_USER_ENV);
+        std::env::remove_var(ADMIN_PASSWORD_ENV);
         let config = overlay_config(
             r#"[[backends]]
 name = "navidrome"
@@ -801,6 +856,12 @@ navidrome_instance = true
         assert!(config.backends[0].is_scan_target());
         assert!(!config.backends[1].is_scan_target());
         let msg = config.validate_auth().unwrap_err();
+        if let Some(u) = saved_user {
+            std::env::set_var(ADMIN_USER_ENV, u);
+        }
+        if let Some(p) = saved_pass {
+            std::env::set_var(ADMIN_PASSWORD_ENV, p);
+        }
         assert!(msg.contains("NAVIDROME_ADMIN_USER"), "got: {msg}");
         assert!(msg.contains("NAVIDROME_ADMIN_PASSWORD"), "got: {msg}");
         assert!(msg.contains("'navidrome'"), "must name the target, got: {msg}");

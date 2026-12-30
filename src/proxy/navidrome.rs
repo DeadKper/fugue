@@ -5,8 +5,9 @@
 //! directory navidrome mounts read-only. Navidrome does not watch the
 //! filesystem, so fugue schedules a debounced `startScan` against the
 //! navidrome instance(s) — the scan targets: every backend that is NOT a
-//! downloader and owns its own credentials (static/internal; passthrough
-//! fiestas are downloaders, never instances) — using the dedicated admin
+//! downloader and owns its own credentials (static, with own creds or the
+//! env-admin fallback; passthrough fiestas are downloaders, never
+//! instances) — using the dedicated admin
 //! credentials from the environment (never the backend's own user). Once the
 //! scan returns, the navidrome cache is refreshed and dedup re-run so the new
 //! twin becomes resolvable immediately instead of waiting for the next
@@ -67,7 +68,7 @@ impl ScanScheduler {
 }
 
 /// Fire `startScan` on every scan target (the navidrome instances:
-/// non-downloader static/internal backends — NOT the knob-marked fiestas,
+/// non-downloader static backends — NOT the knob-marked fiestas,
 /// which are passthrough downloaders), then refresh each target's cache and
 /// re-run dedup so the nav twin enters dedup_members immediately.
 async fn scan_and_refresh(db: &SqlitePool, backends: &[BackendClient]) {

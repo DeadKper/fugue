@@ -14,8 +14,10 @@ report_version = "0.66.0"
 # auth_mode (per backend, default "passthrough"): how backend calls sign.
 #   "passthrough" — the CLIENT's credentials are relayed verbatim; fugue
 #     stores no backend passwords. Requires [auth.relay] below.
-#   "static" — use this backend's own username/password (legacy).
-#   "internal" — sign with the shared [auth.internal] service identity.
+#   "static" — sign with this backend's own username/password (legacy).
+#     With EMPTY (or no) username/password, fugue signs with the env admin
+#     identity instead — NAVIDROME_ADMIN_USER / NAVIDROME_ADMIN_PASSWORD
+#     (the navidrome instance owner). Both env vars are required then.
 #
 # Per-client auth: when [auth.relay] is set, every client request is
 # validated by a ping to the relay backend using the client's own u/t/s
@@ -26,12 +28,6 @@ report_version = "0.66.0"
 # the Subsonic endpoint that clients' credentials are validated against.
 [auth.relay]
 url = "http://navidrome:4533"
-
-# Optional: shared service identity for internal-mode backends and for
-# fugue's own calls without client context (cache refresh, health probe).
-# [auth.internal]
-# username = "fugue-internal"
-# password = "internal-service-password"
 
 # Legacy local-users mode (only when NO [auth.relay] is configured):
 # [[auth.users]]
@@ -49,9 +45,10 @@ weight = 10  # Higher weight = preferred for dedup
 # navidrome_instance = true
 #   When a download completes through this backend, fugue fires a debounced
 #   startScan against the scan targets — every backend that is NOT a
-#   downloader and owns its own credentials (auth_mode = static or internal;
-#   those are the navidrome instances). Playback prefers a matched twin on
-#   the instance and merges its replayGain into getSong responses.
+#   downloader and owns its own credentials (auth_mode = static, with own
+#   creds or the env-admin fallback; those are the navidrome instances).
+#   Playback prefers a matched twin on the instance and merges its
+#   replayGain into getSong responses.
 #   Scan credentials come from the environment (never toml), attached to the
 #   scan targets:
 #     NAVIDROME_ADMIN_USER / NAVIDROME_ADMIN_PASSWORD (required when a
@@ -65,6 +62,14 @@ weight = 10  # Higher weight = preferred for dedup
 # username = "fugue"
 # password = "shared-password"
 # weight = 5
+#
+# The navidrome instance itself: static with EMPTY creds = sign with the
+# env admin identity (NAVIDROME_ADMIN_USER / NAVIDROME_ADMIN_PASSWORD):
+# [[backends]]
+# name = "navidrome"
+# url = "http://navidrome:4533"
+# auth_mode = "static"
+# weight = 15
 
 # Jellyfin via the Subfin plugin. Use the device login from /subfin/,
 # not the Jellyfin account password.

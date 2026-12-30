@@ -104,8 +104,9 @@ to passthrough backends verbatim — no passwords stored in fugue.toml, and
 per-client permissions apply end to end. Backends default to
 `auth_mode = "passthrough"`; use `auth_mode = "static"` (with the backend's
 own username/password) for servers that shouldn't see client credentials,
-and `auth_mode = "internal"` with `[auth.internal]` for service-owned
-servers. `fugue api-key` clients work only when `auth.users` is also
+or with EMPTY username/password to sign with the env admin identity
+(`NAVIDROME_ADMIN_USER`/`_PASSWORD`, the navidrome instance owner).
+`fugue api-key` clients work only when `auth.users` is also
 configured (relay mode has no proxy-side key store).
 
 Legacy setup (Fugue-managed proxy users, no relay):
@@ -238,11 +239,9 @@ For technical details on the P2P architecture, see `cargo doc` for the `social` 
 | `auth.users[].username` | — | — | Proxy login username (legacy mode) |
 | `auth.users[].password` | — | — | Proxy login password (legacy mode) |
 | `auth.relay.url` | — | — | Subsonic endpoint that validates client credentials per request (required for passthrough backends) |
-| `auth.internal.username` | — | — | Service identity for internal-mode backends |
-| `auth.internal.password` | — | — | Service identity password |
 | `backends[].name` | — | — | Display name for this backend |
 | `backends[].url` | — | — | Backend Subsonic API URL |
-| `backends[].auth_mode` | — | `passthrough` | `passthrough` (relay client creds), `static` (own creds), `internal` (signs with `[auth.internal]`) |
+| `backends[].auth_mode` | — | `passthrough` | `passthrough` (relay client creds), `static` (own creds; empty = sign with the env admin identity) |
 | `backends[].username` | — | — | Backend login username (static mode) |
 | `backends[].password` | — | — | Backend login password (static mode) |
 | `server.report_version` | — | `0.66.0` | Version string reported to clients (feishin gates features on it) |

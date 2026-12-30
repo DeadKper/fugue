@@ -929,7 +929,7 @@ mod refresh_auth_tests {
     }
 
     // RED (written before implementation, fix round 4): the live probe showed
-    // refresh 401s on passthrough by design (AuthSource::Internal resolves to
+    // refresh 401s on passthrough by design (AuthSource::None resolves to
     // Creds::Empty), so fiesta catalogs were NEVER cached — `tracks`/
     // `dedup_members` held only backend-0 rows and find_nav_twin could never
     // form a cross-backend group. A passthrough refresh must sign with the

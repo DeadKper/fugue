@@ -471,13 +471,13 @@ mod replay_gain_merge_tests {
         (addr, hits)
     }
 
-    /// The navidrome instance: scan target (non-downloader, internal auth).
+    /// The navidrome instance: scan target (non-downloader, static auth).
     fn nav_backend(url: &str) -> BackendClient {
         BackendClient::new_with_navidrome(
             0,
             "nav".into(),
             url.into(),
-            AuthMode::Internal {
+            AuthMode::Static {
                 username: "u".into(),
                 password: "p".into(),
             },

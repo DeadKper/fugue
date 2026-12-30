@@ -1138,14 +1138,13 @@ mod tests {
                 auth: AuthConfig {
                     users: vec![],
                     relay: None,
-                    internal: None,
                 },
                 cache: Default::default(),
                 social: Default::default(),
                 scoring: Default::default(),
             };
             // fiesta-dz: downloader (knob=true, passthrough); nav: the scan
-            // target (non-knob, internal).
+            // target (non-knob, static).
             let fiesta = fiesta_wire_client(1, "fiesta-dz", "http://fiesta-unused", true);
             let nav = fiesta_wire_client(0, "nav", "http://nav-unused", false);
             let state = AppState::new(config, vec![nav, fiesta], db, HealthRegistry::new());
@@ -1177,8 +1176,8 @@ mod tests {
                 if downloader {
                     AuthMode::Passthrough
                 } else {
-                    AuthMode::Internal {
-                        username: "fugue-internal".into(),
+                    AuthMode::Static {
+                        username: "nav-admin".into(),
                         password: "pw".into(),
                     }
                 },
@@ -1229,8 +1228,8 @@ mod tests {
                 0,
                 "nav".into(),
                 url.into(),
-                AuthMode::Internal {
-                    username: "fugue-internal".into(),
+                AuthMode::Static {
+                    username: "nav-admin".into(),
                     password: "pw".into(),
                 },
                 15,
@@ -1295,7 +1294,7 @@ mod tests {
                     url: nav_url.clone(),
                     username: None,
                     password: None,
-                    auth_mode: Some("internal".into()),
+                    auth_mode: Some("static".into()),
                     weight: 15,
                     quirks: None,
                     search_sorted_by: None,
@@ -1307,7 +1306,6 @@ mod tests {
                 auth: AuthConfig {
                     users: vec![],
                     relay: None,
-                    internal: None,
                 },
                 cache: Default::default(),
                 social: Default::default(),
