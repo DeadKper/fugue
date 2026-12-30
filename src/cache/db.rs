@@ -717,6 +717,66 @@ pub async fn cache_stats(db: &SqlitePool) -> Result<(i64, i64, i64), FugueError>
     Ok((artists.0, albums.0, tracks.0))
 }
 
+/// Full catalog dump for empty-query search3: every cached artist, album
+/// and track (dedup-hidden rows excluded), up to the requested counts.
+pub async fn browse_cached(
+    db: &SqlitePool,
+    artist_count: usize,
+    album_count: usize,
+    song_count: usize,
+) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), FugueError> {
+    let artists = get_all_artists(db).await?;
+    let artists = artists.into_iter().take(artist_count).collect();
+
+    let albums: Vec<(String,)> = sqlx::query_as(
+        "SELECT data_json FROM albums
+         WHERE id NOT IN (
+           SELECT dm.namespaced_id FROM dedup_members dm
+           JOIN dedup_groups dg ON dg.fingerprint = dm.fingerprint
+           WHERE dg.entity_type = 'album'
+           AND dm.namespaced_id != (
+             SELECT dm2.namespaced_id FROM dedup_members dm2
+             WHERE dm2.fingerprint = dm.fingerprint
+             ORDER BY dm2.score DESC, dm2.rowid ASC
+             LIMIT 1
+           )
+         )
+         LIMIT ?",
+    )
+    .bind(album_count as i64)
+    .fetch_all(db)
+    .await?;
+    let albums = albums
+        .into_iter()
+        .filter_map(|(json,)| serde_json::from_str(&json).ok())
+        .collect();
+
+    let songs: Vec<(String,)> = sqlx::query_as(
+        "SELECT data_json FROM tracks
+         WHERE id NOT IN (
+           SELECT dm.namespaced_id FROM dedup_members dm
+           JOIN dedup_groups dg ON dg.fingerprint = dm.fingerprint
+           WHERE dg.entity_type = 'track'
+           AND dm.namespaced_id != (
+             SELECT dm2.namespaced_id FROM dedup_members dm2
+             WHERE dm2.fingerprint = dm.fingerprint
+             ORDER BY dm2.score DESC, dm2.rowid ASC
+             LIMIT 1
+           )
+         )
+         LIMIT ?",
+    )
+    .bind(song_count as i64)
+    .fetch_all(db)
+    .await?;
+    let songs = songs
+        .into_iter()
+        .filter_map(|(json,)| serde_json::from_str(&json).ok())
+        .collect();
+
+    Ok((artists, albums, songs))
+}
+
 #[cfg(test)]
 mod search_tests {
     use super::*;

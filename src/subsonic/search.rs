@@ -135,10 +135,16 @@ pub async fn search3(
     );
 
     // Cache path has no offset params: skip it whenever any offset > 0.
-    if !query.is_empty() && artist_offset == 0 && album_offset == 0 && song_offset == 0 {
-        if let Ok((artists, albums, songs)) =
+    // An empty query is a catalog dump, not a search: the fiestas' upstream
+    // shims answer it with a single arbitrary row, so it must come from the
+    // cache (fed by backend refreshes) or clients' library sync collapses.
+    let catalog_dump = query.is_empty();
+    if (catalog_dump || !query.is_empty()) && artist_offset == 0 && album_offset == 0 && song_offset == 0 {
+        if let Ok((artists, albums, songs)) = if catalog_dump {
+            cache_db::browse_cached(state.db(), artist_count, album_count, song_count).await
+        } else {
             cache_db::search_cached(state.db(), &query, artist_count, album_count, song_count).await
-        {
+        } {
             if !artists.is_empty() || !albums.is_empty() || !songs.is_empty() {
                 debug!("search3 serving from cache");
                 let mut body = json!({
@@ -225,4 +231,229 @@ pub async fn search3(
     canon::apply(&state, &mut merged).await;
 
     Ok(SubsonicResponse::ok(params.format, merged))
+}
+
+#[cfg(test)]
+mod search3_fanout_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::proxy::backend::{AuthMode, AuthSource, BackendClient, ClientAuth};
+    use crate::state::AppState;
+    use crate::health::probe::HealthRegistry;
+    use crate::subsonic::session::FlexAuth;
+    use sqlx::SqlitePool;
+    use std::sync::{Arc, Mutex};
+
+    async fn test_db() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for (idx, name) in [(0, "nav"), (1, "dz")] {
+            sqlx::query("INSERT INTO backends (idx, name, url) VALUES (?, ?, ?)")
+                .bind(idx)
+                .bind(name)
+                .bind(format!("http://{name}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool
+    }
+
+    /// Mock dz backend: returns 3 skillet songs on search3; records hits.
+    fn mock_backend() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req2 = requests.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                req2.lock().unwrap().push(text.lines().next().unwrap_or("").to_string());
+                let body = r#"{"subsonic-response":{"status":"ok","searchResult3":{"artist":[],"album":[],"song":[
+                    {"id":"MTpleHQtZGVlemVyLXNvbmctMQ","name":"Falling Inside the Black","title":"Falling Inside the Black","artist":"Skillet"},
+                    {"id":"MTpleHQtZGVlemVyLXNvbmctMg","name":"Whispers in the Dark","title":"Whispers in the Dark","artist":"Skillet"},
+                    {"id":"MTpleHQtZGVlemVyLXNvbmctMw","name":"Rebirthing","title":"Rebirthing","artist":"Skillet"}]}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    fn backend_client(index: usize, url: &str) -> BackendClient {
+        BackendClient::new_with_navidrome(
+            index,
+            "dz".into(),
+            url.into(),
+            AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+            true,
+            None,
+        )
+    }
+
+    fn test_config() -> Config {
+        Config {
+            server: crate::config::ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                log_level: "info".into(),
+                report_version: "0.66.0".into(),
+            },
+            backends: vec![],
+            auth: crate::config::AuthConfig { users: vec![], relay: None },
+            cache: Default::default(),
+            social: Default::default(),
+            scoring: Default::default(),
+        }
+    }
+
+    // Regression (live incident 2026-12-30): an artist-name query that
+    // matches NOTHING in the cache must fan out to the backends. The old
+    // short-circuit only required a non-empty cache answer; with the
+    // title-only track matcher the answer was 1 artist / 0 songs and
+    // clients got no songs at all. The cache/db.rs matcher fix makes the
+    // artist query find songs too — this wire test pins the fanout path
+    // end to end: a cache miss reaches the backend.
+    #[tokio::test]
+    async fn cache_miss_fans_out_to_backends() {
+        let db = test_db().await;
+        let (url, requests) = mock_backend();
+        let state = AppState::new(
+            test_config(),
+            vec![backend_client(1, &url)],
+            db,
+            HealthRegistry::new(),
+        );
+        let auth = FlexAuth {
+            username: "probe".into(),
+            auth_source: AuthSource::Client(ClientAuth::Plain {
+                username: "u".into(),
+                password: "p".into(),
+            }),
+        };
+        let params = SubsonicParams {
+            username: "probe".into(),
+            version: "1.16.1".into(),
+            client: "probe".into(),
+            format: crate::subsonic::params::ResponseFormat::Json,
+            raw: [
+                ("query".to_string(), "nonexistent-title-xyz".to_string()),
+                ("songCount".to_string(), "5".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let resp = search3(auth, State(state), params).await.unwrap();
+        let body = axum::body::to_bytes(
+            resp.into_response().into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let songs = json["subsonic-response"]["searchResult3"]["song"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(songs.len(), 3, "cache miss must fan out; got {json}");
+        assert!(
+            requests.lock().unwrap().len() > 0,
+            "backend must have been called"
+        );
+    }
+
+    // Regression (live incident 2026-12-30, ink sync): an empty query is a
+    // catalog dump, not a search. Fiestas' upstream shims return a single
+    // arbitrary row for it, so the fanout answer collapsed ink's library
+    // sync to 1 song. The cache (fed by backend refreshes) holds the full
+    // enumerated catalog — an empty query must serve the cache.
+    #[tokio::test]
+    async fn empty_query_serves_catalog_from_cache() {
+        let db = test_db().await;
+        for (i, (title, artist)) in [
+            ("Feel Good Inc", "Gorillaz"),
+            ("Nights", "Frank Ocean"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let namespaced = crate::id::encode_id(1, &format!("raw-{i}"));
+            crate::cache::db::upsert_track(
+                &db,
+                &namespaced,
+                1,
+                &format!("raw-{i}"),
+                title,
+                Some(artist),
+                Some("album-x"),
+                None,
+                Some(1),
+                Some(200),
+                Some(320),
+                Some("audio/flac"),
+                Some("flac"),
+                "{}",
+            )
+            .await
+            .unwrap();
+        }
+        let (url, requests) = mock_backend();
+        let state = AppState::new(
+            test_config(),
+            vec![backend_client(1, &url)],
+            db,
+            HealthRegistry::new(),
+        );
+        let auth = FlexAuth {
+            username: "probe".into(),
+            auth_source: AuthSource::Client(ClientAuth::Plain {
+                username: "u".into(),
+                password: "p".into(),
+            }),
+        };
+        let params = SubsonicParams {
+            username: "probe".into(),
+            version: "1.16.1".into(),
+            client: "probe".into(),
+            format: crate::subsonic::params::ResponseFormat::Json,
+            raw: [
+                ("query".to_string(), String::new()),
+                ("songCount".to_string(), "500".to_string()),
+                ("artistCount".to_string(), "0".to_string()),
+                ("albumCount".to_string(), "0".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let resp = search3(auth, State(state), params).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_response().into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let songs = json["subsonic-response"]["searchResult3"]["song"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            songs.len(),
+            2,
+            "empty query must serve the cached catalog (2 seeded), not the backend's 1-song relay; got {json}"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            0,
+            "empty query must not hit backends (catalog lives in cache)"
+        );
+    }
 }
