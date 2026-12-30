@@ -16,7 +16,15 @@ use crate::proxy::quirks::{self, BackendQuirks, PlannedCall};
 pub enum ClientAuth {
     /// Validated plaintext u/p credentials (from relay validation).
     Plain { username: String, password: String },
-    /// apiKey-authenticated client: no password to relay.
+    /// Validated u/t/s token credentials: forwarded VERBATIM to
+    /// passthrough backends (they validate md5(their pw + client salt)
+    /// — all backends share the navidrome password).
+    Token {
+        username: String,
+        token: String,
+        salt: String,
+    },
+    /// apiKey-authenticated client: navidrome-scoped key, no relay.
     ApiKey,
 }
 
@@ -117,41 +125,73 @@ impl BackendClient {
         extra_params: &[(&str, &str)],
         source: &AuthSource,
     ) -> String {
-        let (username, password) = match &self.auth_mode {
-            AuthMode::Static { username, password } => (username, password),
-            AuthMode::Internal { username, password } => (username, password),
+        enum Creds {
+            Sign(String, String),
+            Verbatim(String, String, String),
+            Empty,
+        }
+        let creds = match &self.auth_mode {
+            AuthMode::Static { username, password } => {
+                Creds::Sign(username.clone(), password.clone())
+            }
+            AuthMode::Internal { username, password } => {
+                Creds::Sign(username.clone(), password.clone())
+            }
             AuthMode::Passthrough => match source {
                 AuthSource::Client(ClientAuth::Plain { username, password }) => {
-                    (username, password)
+                    Creds::Sign(username.clone(), password.clone())
                 }
+                AuthSource::Client(ClientAuth::Token {
+                    username,
+                    token,
+                    salt,
+                }) => Creds::Verbatim(username.clone(), token.clone(), salt.clone()),
                 other => {
                     error!(
-                        "backend {} is passthrough but call has no relayed client credentials (source={:?}); misconfigured caller or api-key client",
+                        "backend {} is passthrough but call has no relayable client credentials (source={:?}); misconfigured caller or api-key client",
                         self.name, other
                     );
-                    (&"".to_string(), &"".to_string())
+                    Creds::Empty
                 }
             },
         };
-        let salt: String = rand::rng()
-            .sample_iter(&rand::distr::Alphanumeric)
-            .take(16)
-            .map(char::from)
-            .collect();
-
-        let mut hasher = Md5::new();
-        hasher.update(password.as_bytes());
-        hasher.update(salt.as_bytes());
-        let token = hex::encode(hasher.finalize());
-
-        let mut pairs: Vec<(&str, String)> = vec![
-            ("u", username.clone()),
-            ("t", token),
-            ("s", salt),
-            ("v", "1.16.1".into()),
-            ("c", "fugue".into()),
-            ("f", "json".into()),
-        ];
+        let mut pairs: Vec<(&str, String)> = match creds {
+            Creds::Verbatim(username, token, salt) => vec![
+                ("u", username),
+                ("t", token),
+                ("s", salt),
+                ("v", "1.16.1".into()),
+                ("c", "fugue".into()),
+                ("f", "json".into()),
+            ],
+            Creds::Sign(username, password) => {
+                let salt: String = rand::rng()
+                    .sample_iter(&rand::distr::Alphanumeric)
+                    .take(16)
+                    .map(char::from)
+                    .collect();
+                let mut hasher = Md5::new();
+                hasher.update(password.as_bytes());
+                hasher.update(salt.as_bytes());
+                let token = hex::encode(hasher.finalize());
+                vec![
+                    ("u", username),
+                    ("t", token),
+                    ("s", salt),
+                    ("v", "1.16.1".into()),
+                    ("c", "fugue".into()),
+                    ("f", "json".into()),
+                ]
+            }
+            Creds::Empty => vec![
+                ("u", "".into()),
+                ("t", "".into()),
+                ("s", "".into()),
+                ("v", "1.16.1".into()),
+                ("c", "fugue".into()),
+                ("f", "json".into()),
+            ],
+        };
         for (k, v) in extra_params {
             pairs.push((k, v.to_string()));
         }
@@ -356,5 +396,56 @@ impl BackendClient {
             error!("backend {} redirect failed: {}", self.name, e);
             FugueError::Backend(format!("{}: redirect: {e}", self.name))
         })
+    }
+}
+
+#[cfg(test)]
+mod token_forwarding_tests {
+    use super::*;
+
+    // RED (written before implementation): a token-authed client's u/t/s
+    // must be forwarded VERBATIM to a passthrough backend (fiesta validates
+    // md5(its pw + client salt) — same navidrome password everywhere).
+    // Previously token auth degraded to AuthSource::None → passthrough 401.
+    #[test]
+    fn token_client_creds_forwarded_verbatim() {
+        let client = BackendClient::new(
+            0,
+            "dz".into(),
+            "http://dz".into(),
+            AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+        );
+        let source = AuthSource::Client(ClientAuth::Token {
+            username: "missael".into(),
+            token: "tok123".into(),
+            salt: "salt456".into(),
+        });
+        let url = client.build_url("search3", &[("query", "x")], &source);
+        assert!(url.contains("u=missael"), "u must be forwarded: {url}");
+        assert!(url.contains("t=tok123"), "t must be verbatim: {url}");
+        assert!(url.contains("s=salt456"), "s must be verbatim: {url}");
+        // the signed-token path must NOT have replaced the client token
+        assert!(!url.contains("t=0872ab"), "no signed token: {url}");
+    }
+
+    #[test]
+    fn api_key_client_still_rejected_loudly() {
+        let client = BackendClient::new(
+            0,
+            "dz".into(),
+            "http://dz".into(),
+            AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+        );
+        let url = client.build_url("search3", &[], &AuthSource::Client(ClientAuth::ApiKey));
+        // falls back to empty creds (loud error logged) — must NOT panic
+        assert!(url.contains("u="));
     }
 }

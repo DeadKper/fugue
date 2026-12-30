@@ -50,13 +50,21 @@ impl AuthenticatedUser {
     /// backends, own-creds signing on static ones).
     pub fn auth_source(&self) -> AuthSource {
         use crate::proxy::backend::AuthSource as AS;
-        if let Some(ClientAuth::Plain { username, password }) = &self.client_auth {
-            AS::Client(ClientAuth::Plain {
+        match &self.client_auth {
+            Some(ClientAuth::Plain { username, password }) => AS::Client(ClientAuth::Plain {
                 username: username.clone(),
                 password: password.clone(),
-            })
-        } else {
-            AS::None
+            }),
+            Some(ClientAuth::Token {
+                username,
+                token,
+                salt,
+            }) => AS::Client(ClientAuth::Token {
+                username: username.clone(),
+                token: token.clone(),
+                salt: salt.clone(),
+            }),
+            _ => AS::None,
         }
     }
 }
@@ -393,8 +401,15 @@ fn client_auth_from_params(
         }));
     }
     if params.contains_key("t") && params.contains_key("s") && has_user {
-        // Token auth: password is a one-way md5 — unrecoverable.
-        return Ok(Some(ClientAuth::ApiKey));
+        // Token auth: forwarded verbatim to passthrough backends
+        // (they validate md5(their pw + client salt); all backends
+        // share the navidrome password). Not recoverable as plaintext,
+        // but no longer relay-hostile.
+        return Ok(Some(ClientAuth::Token {
+            username: params.get("u").unwrap().clone(),
+            token: params.get("t").unwrap().clone(),
+            salt: params.get("s").unwrap().clone(),
+        }));
     }
     Ok(None)
 }
@@ -522,14 +537,22 @@ mod relay_tests {
     }
 
     #[test]
-    fn token_auth_cannot_relay_password() {
+    fn token_auth_maps_to_forwardable_token() {
         let mut p = HashMap::new();
         p.insert("u".into(), "missael".into());
         p.insert("t".into(), "abc".into());
         p.insert("s".into(), "salt".into());
         match client_auth_from_params(&p).unwrap() {
-            Some(ClientAuth::ApiKey) => {} // unrecoverable password -> relay-hostile
-            other => panic!("expected ApiKey proxy, got {:?}", other),
+            Some(ClientAuth::Token {
+                username,
+                token,
+                salt,
+            }) => {
+                assert_eq!(username, "missael");
+                assert_eq!(token, "abc");
+                assert_eq!(salt, "salt");
+            }
+            other => panic!("expected Token, got {:?}", other),
         }
     }
 
