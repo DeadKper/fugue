@@ -272,11 +272,15 @@ impl BackendConfig {
 
     /// Dedicated admin creds for navidrome scans, read straight from the
     /// environment (compose maps them from the stack .env; index-fragile
-    /// `FUGUE_BACKENDS_x_` overrides would be unusable here).
+    /// `FUGUE_BACKENDS_x_` overrides would be unusable here). Call this only
+    /// on scan-target backends — the `is_scan_target` gate lives at the call
+    /// site; here the creds are ALWAYS required (the round-2 bug was passing
+    /// `is_navidrome_instance()`, which is false for targets, and
+    /// short-circuiting to empty creds).
     pub fn navidrome_admin_creds(&self) -> Result<(String, String), String> {
         let user = env_nonempty(ADMIN_USER_ENV);
         let password = env_nonempty(ADMIN_PASSWORD_ENV);
-        check_navidrome_admin_creds(&self.name, self.is_navidrome_instance(), user, password)
+        check_navidrome_admin_creds(&self.name, true, user, password)
     }
 }
 
@@ -289,13 +293,16 @@ fn env_nonempty(key: &str) -> Option<String> {
 
 /// Validation rule for the navidrome scan credentials, split out of the env
 /// read so it can be exercised without mutating process state.
+/// `creds_required` means the caller has already gated on a scan target; a
+/// required-but-missing pair is an error, never an empty credential (an
+/// empty user made navidrome reject scans with "missing parameter: 'u'").
 pub fn check_navidrome_admin_creds(
     backend_name: &str,
-    navidrome_instance: bool,
+    creds_required: bool,
     user: Option<String>,
     password: Option<String>,
 ) -> Result<(String, String), String> {
-    if !navidrome_instance {
+    if !creds_required {
         return Ok((String::new(), String::new()));
     }
     let mut missing = Vec::new();
@@ -308,7 +315,7 @@ pub fn check_navidrome_admin_creds(
     match (user, password) {
         (Some(u), Some(p)) => Ok((u, p)),
         _ => Err(format!(
-            "backend '{}' has navidrome_instance = true but the scan admin credentials are missing from the environment: set {}",
+            "backend '{}' is a navidrome scan target but the scan admin credentials are missing from the environment: set {}",
             backend_name,
             missing.join(" and ")
         )),
@@ -769,8 +776,14 @@ url = "http://navidrome:4533"
         Figment::new().merge(Toml::string(&raw)).extract().unwrap()
     }
 
+    /// Serializes tests that read or mutate the scan-admin env vars: cargo
+    /// runs tests in parallel and std::env is process-global, so an env-
+    /// setting test racing an env-expecting-unset test flips results.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn knob_without_env_vars_fails_on_scan_target() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
         let config = overlay_config(
             r#"[[backends]]
 name = "navidrome"
@@ -828,6 +841,7 @@ navidrome_instance = true
 
     #[test]
     fn knob_downloader_with_target_missing_both_env_vars_names_them() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
         // Hermetic: whatever the dev shell exports must not leak into this test.
         let saved_user = std::env::var(ADMIN_USER_ENV).ok();
         let saved_pass = std::env::var(ADMIN_PASSWORD_ENV).ok();
@@ -856,6 +870,50 @@ navidrome_instance = true
         assert!(msg.contains("NAVIDROME_ADMIN_USER"), "got: {msg}");
         assert!(msg.contains("NAVIDROME_ADMIN_PASSWORD"), "got: {msg}");
         assert!(msg.contains("'nav'"), "must name the scan target, got: {msg}");
+    }
+
+    // RED (written before implementation, fix round 3): navidrome_admin_creds
+    // short-circuited to Ok(("", "")) for scan targets (the old bool meant
+    // "is a navidrome_instance", false for them), so startScan went out with
+    // EMPTY creds ("missing parameter: 'u'"). It must return the env creds.
+    #[test]
+    fn scan_target_admin_creds_return_env_values_not_empty() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        // Hermetic: whatever the dev shell exports must not leak into this test.
+        let saved_user = std::env::var(ADMIN_USER_ENV).ok();
+        let saved_pass = std::env::var(ADMIN_PASSWORD_ENV).ok();
+        std::env::set_var(ADMIN_USER_ENV, "scan-admin-user");
+        std::env::set_var(ADMIN_PASSWORD_ENV, "scan-admin-password");
+        let config = overlay_config(
+            r#"[[backends]]
+name = "nav"
+url = "http://navidrome:4533"
+auth_mode = "static"
+username = "fugue-internal"
+password = "svc"
+[[backends]]
+name = "fiesta-dz"
+url = "http://fiesta-dz:8080"
+navidrome_instance = true
+"#,
+        );
+        let creds = config.backends[0].navidrome_admin_creds();
+        if let Some(u) = saved_user {
+            std::env::set_var(ADMIN_USER_ENV, u);
+        } else {
+            std::env::remove_var(ADMIN_USER_ENV);
+        }
+        if let Some(p) = saved_pass {
+            std::env::set_var(ADMIN_PASSWORD_ENV, p);
+        } else {
+            std::env::remove_var(ADMIN_PASSWORD_ENV);
+        }
+        let creds = creds.unwrap();
+        assert_eq!(
+            creds,
+            ("scan-admin-user".into(), "scan-admin-password".into()),
+            "scan target must get the env creds, not the empty short-circuit"
+        );
     }
 
     #[test]
