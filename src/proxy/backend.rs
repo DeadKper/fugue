@@ -184,7 +184,7 @@ impl BackendClient {
 
     /// Password check. Bandcamp `ping` succeeds even when the password is wrong.
     pub async fn probe_login(&self) -> Result<Value, FugueError> {
-        self.request_json(self.quirks.login_probe(), &[], &AuthSource::None)
+        self.request_json(self.quirks.login_probe(), &[], &self.refresh_auth())
             .await
     }
 

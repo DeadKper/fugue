@@ -118,3 +118,55 @@ pub fn spawn_health_probe(
         }
     });
 }
+
+#[cfg(test)]
+mod probe_auth_tests {
+    use crate::proxy::backend::{AuthMode, BackendClient};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    /// RED: the health probe on a passthrough backend must sign with the
+    /// env admin creds (Override), not empty creds — empty creds 401 three
+    /// times and mark the backend unavailable, breaking fallback dedup.
+    #[tokio::test]
+    async fn passthrough_probe_signs_with_admin_creds_not_empty() {
+        let requests = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let requests2 = requests.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if let Some(line) = String::from_utf8_lossy(&buf[..n]).lines().next() {
+                    requests2.lock().unwrap().push(line.to_string());
+                }
+                let body = r#"{"subsonic-response":{"status":"ok"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = BackendClient::new_with_navidrome(
+            0,
+            "dz".into(),
+            format!("http://{addr}"),
+            AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+            true,
+            Some(("admin".into(), "pw".into())),
+        );
+
+        let result = client.probe_login().await;
+        assert!(result.is_ok(), "probe must succeed with admin creds: {result:?}");
+        let line = requests.lock().unwrap().first().cloned().unwrap_or_default();
+        assert!(line.contains("u=admin"), "probe request must sign u=admin, got: {line}");
+    }
+}
