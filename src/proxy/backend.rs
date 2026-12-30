@@ -72,18 +72,26 @@ pub struct BackendClient {
     pub sort_expectation: config::SortExpectation,
     /// Additive RRF numerator boost for search ranking (default 0).
     pub search_boost: f64,
-    /// This backend is the navidrome instance that catalogs downloader files
-    /// (config knob `navidrome_instance = true`). Playback overlay and RG
-    /// merge consult it; the scan trigger targets it.
+    /// This backend is a DOWNLOADER whose downloads get scanned into the
+    /// navidrome instance(s) (config knob `navidrome_instance = true`).
+    /// The scan trigger fires on its completions; the overlay prefers a
+    /// twin on the instance instead of its own bytes.
     pub navidrome_instance: bool,
     /// Dedicated admin creds for navidrome `startScan`, resolved from the
-    /// environment at startup. Never the backend's own user (that account is
-    /// a possibly-non-admin client account).
+    /// environment at startup, attached to the scan targets (the navidrome
+    /// instances: non-downloader static/internal backends). Never the
+    /// backend's own user (that account is a possibly-non-admin client
+    /// account).
     pub scan_admin: Option<(String, String)>,
     http: Client,
 }
 
 impl BackendClient {
+    /// A scan target: the navidrome instance itself — a non-downloader
+    /// backend that owns its own credentials (static/internal).
+    pub fn is_scan_target(&self) -> bool {
+        !self.navidrome_instance && !matches!(self.auth_mode, AuthMode::Passthrough)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         index: usize,

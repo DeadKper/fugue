@@ -129,11 +129,12 @@ async fn stream_with_fallback(
 
         Err(last_err.unwrap_or_else(|| FugueError::NotFound("All dedup sources failed".into())))
     } else {
-        // Regular ID — try direct route first. For a downloader backend, an
-        // existing navidrome twin is preferred: navidrome is the playback
-        // overlay (D4), the downloader is bytes-of-last-resort.
+        // Regular ID — try direct route first. For a downloader backend
+        // (the knob marks downloaders), an existing navidrome twin is
+        // preferred: navidrome is the playback overlay (D4), the downloader
+        // is bytes-of-last-resort.
         let (backend, original_id) = route_to_backend(state, id)?;
-        if !backend.navidrome_instance {
+        if backend.navidrome_instance {
             match navidrome_overlay_source(state, id).await {
                 Ok(Some((nav_backend, nav_original_id))) => {
                     debug!(
@@ -418,15 +419,16 @@ async fn proxy_stream_prefer_file(
     }
 }
 
-/// A full file just streamed/downloaded through a downloader backend: the
-/// bytes now exist in the directory navidrome mounts, so schedule the
-/// debounced scan+refresh. Never on the navidrome backend itself (its files
-/// are already cataloged) and never blocking the response.
+/// A full file just streamed/downloaded through a downloader backend (the
+/// knob `navidrome_instance = true` marks downloaders): the bytes now exist
+/// in the directory navidrome mounts, so schedule the debounced scan+refresh
+/// against the scan targets (the navidrome instances). No-op when no target
+/// exists, and never blocking the response.
 fn schedule_navidrome_scan(state: &AppState, backend: &BackendClient) {
-    if backend.navidrome_instance {
+    if !backend.navidrome_instance {
         return;
     }
-    if !state.backends().iter().any(|b| b.navidrome_instance) {
+    if !state.backends().iter().any(|b| b.is_scan_target()) {
         return;
     }
     state.scan_scheduler().schedule(
@@ -498,7 +500,8 @@ fn asks_for_transcode(extra: &[(String, String)]) -> bool {
 }
 
 /// The playback overlay: resolve the ext- id's navidrome twin, if any, when
-/// the track has already been cataloged by a navidrome_instance backend.
+/// the track has already been cataloged by the navidrome instance (the scan
+/// target).
 /// Conservative by design: a single healthy twin whose duration is within
 /// 5 s of the ext- id's is the only match — anything else falls through to
 /// the downloader (covers and rerecorded versions must not cross-match).
@@ -507,10 +510,12 @@ async fn navidrome_overlay_source<'a>(
     state: &'a AppState,
     id: &str,
 ) -> Result<Option<(&'a BackendClient, String)>, FugueError> {
+    // Twin lives on the navidrome instance(s): the scan targets, not the
+    // knob-marked downloaders.
     let nav_indices: Vec<usize> = state
         .backends()
         .iter()
-        .filter(|b| b.navidrome_instance)
+        .filter(|b| b.is_scan_target())
         .map(|b| b.index)
         .collect();
     let Some(twin) = navidrome::find_nav_twin(state.db(), id, &nav_indices).await? else {
@@ -1112,14 +1117,85 @@ mod tests {
             assert!(!durations_agree(&db, &ext, None).await);
         }
 
+        // --- Schedule gate: the knob marks DOWNLOADERS, and a full file
+        // through a knob backend must schedule the scan ---
+
+        // RED (written before implementation): schedule_navidrome_scan used
+        // to early-return on knob backends (inverted condition), so the
+        // trigger never fired end-to-end. A knob (fiesta) routed backend must
+        // schedule; a non-knob backend must not.
+        #[tokio::test]
+        async fn knob_backend_completion_schedules_scan() {
+            let db = test_db().await;
+            let config = Config {
+                server: ServerConfig {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    log_level: "info".into(),
+                    report_version: "0.66.0".into(),
+                },
+                backends: vec![],
+                auth: AuthConfig {
+                    users: vec![],
+                    relay: None,
+                    internal: None,
+                },
+                cache: Default::default(),
+                social: Default::default(),
+                scoring: Default::default(),
+            };
+            // fiesta-dz: downloader (knob=true, passthrough); nav: the scan
+            // target (non-knob, internal).
+            let fiesta = fiesta_wire_client(1, "fiesta-dz", "http://fiesta-unused", true);
+            let nav = fiesta_wire_client(0, "nav", "http://nav-unused", false);
+            let state = AppState::new(config, vec![nav, fiesta], db, HealthRegistry::new());
+
+            // No scan scheduled before the trigger.
+            let before = state.scan_scheduler().scheduled_count();
+            schedule_navidrome_scan(&state, state.backend(1).unwrap());
+            let after = state.scan_scheduler().scheduled_count();
+            assert_eq!(
+                after, before + 1,
+                "a full file through a knob downloader must schedule the scan"
+            );
+
+            // A non-knob routed backend (the navidrome instance itself) must
+            // not schedule anything more.
+            schedule_navidrome_scan(&state, state.backend(0).unwrap());
+            assert_eq!(
+                state.scan_scheduler().scheduled_count(),
+                after,
+                "nav-instance completions must not schedule"
+            );
+        }
+
+        fn fiesta_wire_client(index: usize, name: &str, url: &str, downloader: bool) -> BackendClient {
+            BackendClient::new_with_navidrome(
+                index,
+                name.into(),
+                url.into(),
+                if downloader {
+                    AuthMode::Passthrough
+                } else {
+                    AuthMode::Internal {
+                        username: "fugue-internal".into(),
+                        password: "pw".into(),
+                    }
+                },
+                10,
+                None,
+                crate::config::SortExpectation::None,
+                0.0,
+                downloader,
+                None,
+            )
+        }
+
         // --- Wire-level: the twin request must carry the RAW id ---
 
         use crate::config::{AuthConfig, BackendConfig, Config, ServerConfig};
         use crate::health::probe::HealthRegistry;
         use crate::proxy::backend::AuthMode;
-        use crate::proxy::navidrome::ScanScheduler;
-        use crate::state::AppStateInner;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex as StdMutex};
 
         /// Mock navidrome: records every request line it receives, answers
@@ -1161,7 +1237,7 @@ mod tests {
                 None,
                 crate::config::SortExpectation::None,
                 0.0,
-                true,
+                false,
                 None,
             )
         }
@@ -1224,7 +1300,9 @@ mod tests {
                     quirks: None,
                     search_sorted_by: None,
                     search_boost: None,
-                    navidrome_instance: Some(true),
+                    // The navidrome instance is the scan target, NOT a
+                    // downloader: the knob stays off here.
+                    navidrome_instance: Some(false),
                 }],
                 auth: AuthConfig {
                     users: vec![],

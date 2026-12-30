@@ -244,12 +244,15 @@ pub struct BackendConfig {
     /// a flat `boost/rrf_k` additive term). Set 0 to disable.
     #[serde(default)]
     pub search_boost: Option<f64>,
-    /// This backend is the Navidrome instance that catalogs fiesta downloads:
-    /// after a download completes through any other backend, fugue fires a
-    /// debounced `startScan` here (using dedicated admin creds from the
-    /// `NAVIDROME_ADMIN_USER` / `NAVIDROME_ADMIN_PASSWORD` environment
-    /// variables, never the backend's own user), prefers a matched twin on
-    /// this backend at playback, and merges its `replayGain` into `getSong`.
+    /// This backend is a DOWNLOADER whose files get scanned into the
+    /// navidrome instance(s): when a download completes through it, fugue
+    /// fires a debounced `startScan` against every non-downloader backend
+    /// with its own credentials (static/internal — those are the navidrome
+    /// instances; passthrough fiestas are excluded). The scan uses dedicated
+    /// admin creds from the `NAVIDROME_ADMIN_USER` /
+    /// `NAVIDROME_ADMIN_PASSWORD` environment variables, never the backend's
+    /// own user. Playback prefers a matched twin on the navidrome instance
+    /// and merges its `replayGain` into `getSong`.
     #[serde(default)]
     pub navidrome_instance: Option<bool>,
 }
@@ -257,6 +260,14 @@ pub struct BackendConfig {
 impl BackendConfig {
     pub fn is_navidrome_instance(&self) -> bool {
         self.navidrome_instance.unwrap_or(false)
+    }
+
+    /// A scan target: the navidrome instance itself — any backend that is
+    /// NOT a downloader and owns its own credentials (static/internal).
+    /// Passthrough fiestas are downloaders, not instances.
+    pub fn is_scan_target(&self) -> bool {
+        !self.is_navidrome_instance()
+            && self.auth_mode.as_deref().unwrap_or("passthrough") != "passthrough"
     }
 
     /// Dedicated admin creds for navidrome scans, read straight from the
@@ -459,7 +470,16 @@ impl Config {
     /// Validate auth-related invariants. Called after load (and in tests).
     /// Passthrough backends need a relay URL; static backends need creds;
     /// internal backends need [auth.internal]; unknown modes are errors.
+    /// Scan overlay: a downloader (navidrome_instance = true) requires both a
+    /// scan target (non-downloader static/internal backend) and the env
+    /// admin creds on every target.
     pub fn validate_auth(&self) -> Result<(), String> {
+        let any_downloader = self.backends.iter().any(|b| b.is_navidrome_instance());
+        if any_downloader && !self.backends.iter().any(|b| b.is_scan_target()) {
+            return Err(
+                "a backend has navidrome_instance = true (downloader) but no scan target exists: add a non-downloader backend with auth_mode = static or internal (the navidrome instance)".into(),
+            );
+        }
         let relay_configured = self.auth.relay.as_ref().is_some_and(|r| !r.url.is_empty());
         for bc in &self.backends {
             let mode = bc.auth_mode.as_deref().unwrap_or("passthrough");
@@ -504,7 +524,14 @@ impl Config {
                     ));
                 }
             }
-            bc.navidrome_admin_creds()?;
+            // Scan admin creds are required on the scan TARGETS (the navidrome
+            // instances) whenever any downloader (navidrome_instance = true)
+            // exists — those are the only creds startScan may use (D3).
+            if bc.is_scan_target() && self.backends.iter().any(|b| b.is_navidrome_instance()) {
+                let user = env_nonempty(ADMIN_USER_ENV);
+                let password = env_nonempty(ADMIN_PASSWORD_ENV);
+                check_navidrome_admin_creds(&bc.name, true, user, password)?;
+            }
         }
         Ok(())
     }
@@ -722,18 +749,75 @@ not_a_real_key = 1
         ));
     }
 
-    // RED (written before implementation): navidrome_instance = true requires
-    // both scan admin env vars; unset or absent defaults to false and needs
-    // neither.
+    // RED (written before implementation, fix round 2): the knob marks
+    // DOWNLOADERS; the scan TARGETS (non-knob static/internal backends) must
+    // carry the env creds whenever a downloader exists. A downloader with no
+    // static/internal backend has no target — also invalid.
+
+    fn overlay_config(backends_toml: &str) -> Config {
+        let raw = format!(
+            r#"
+[server]
+host = "127.0.0.1"
+port = 4533
+[auth]
+[auth.relay]
+url = "http://navidrome:4533"
+{backends_toml}
+"#
+        );
+        Figment::new().merge(Toml::string(&raw)).extract().unwrap()
+    }
+
     #[test]
-    fn navidrome_instance_defaults_false_without_env_vars() {
+    fn knob_without_env_vars_fails_on_scan_target() {
+        let config = overlay_config(
+            r#"[[backends]]
+name = "navidrome"
+url = "http://navidrome:4533"
+auth_mode = "static"
+username = "fugue-internal"
+password = "svc"
+[[backends]]
+name = "fiesta-dz"
+url = "http://fiesta-dz:8080"
+navidrome_instance = true
+"#,
+        );
+        assert!(config.backends[1].is_navidrome_instance());
+        assert!(config.backends[0].is_scan_target());
+        assert!(!config.backends[1].is_scan_target());
+        let msg = config.validate_auth().unwrap_err();
+        assert!(msg.contains("NAVIDROME_ADMIN_USER"), "got: {msg}");
+        assert!(msg.contains("NAVIDROME_ADMIN_PASSWORD"), "got: {msg}");
+        assert!(msg.contains("'navidrome'"), "must name the target, got: {msg}");
+    }
+
+    #[test]
+    fn knob_without_any_scan_target_fails() {
+        let config = overlay_config(
+            r#"[[backends]]
+name = "fiesta-dz"
+url = "http://fiesta-dz:8080"
+navidrome_instance = true
+"#,
+        );
+        let msg = config.validate_auth().unwrap_err();
+        assert!(
+            msg.contains("scan target"),
+            "must explain no navidrome instance exists, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn knob_defaults_false_without_env_vars() {
         let config = base_config("", "[auth]\n[auth.relay]\nurl = 'http://x'");
         assert!(!config.backends[0].is_navidrome_instance());
         assert_eq!(config.validate_auth(), Ok(()));
     }
 
     #[test]
-    fn navidrome_instance_false_also_valid_without_env_vars() {
+    fn knob_false_also_valid_without_env_vars() {
         let config = base_config(
             "navidrome_instance = false",
             "[auth]\n[auth.relay]\nurl = 'http://x'",
@@ -743,15 +827,24 @@ not_a_real_key = 1
     }
 
     #[test]
-    fn navidrome_instance_missing_both_env_vars_names_them() {
+    fn knob_downloader_with_target_missing_both_env_vars_names_them() {
         // Hermetic: whatever the dev shell exports must not leak into this test.
         let saved_user = std::env::var(ADMIN_USER_ENV).ok();
         let saved_pass = std::env::var(ADMIN_PASSWORD_ENV).ok();
         std::env::remove_var(ADMIN_USER_ENV);
         std::env::remove_var(ADMIN_PASSWORD_ENV);
-        let config = base_config(
-            "navidrome_instance = true",
-            "[auth]\n[auth.relay]\nurl = 'http://x'",
+        let config = overlay_config(
+            r#"[[backends]]
+name = "nav"
+url = "http://navidrome:4533"
+auth_mode = "static"
+username = "fugue-internal"
+password = "svc"
+[[backends]]
+name = "fiesta-dz"
+url = "http://fiesta-dz:8080"
+navidrome_instance = true
+"#,
         );
         let msg = config.validate_auth().unwrap_err();
         if let Some(u) = saved_user {
@@ -762,7 +855,7 @@ not_a_real_key = 1
         }
         assert!(msg.contains("NAVIDROME_ADMIN_USER"), "got: {msg}");
         assert!(msg.contains("NAVIDROME_ADMIN_PASSWORD"), "got: {msg}");
-        assert!(msg.contains("'nav'"), "must name the backend, got: {msg}");
+        assert!(msg.contains("'nav'"), "must name the scan target, got: {msg}");
     }
 
     #[test]

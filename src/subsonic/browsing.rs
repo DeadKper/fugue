@@ -251,13 +251,17 @@ async fn merge_navidrome_replay_gain(
     routed: &crate::proxy::backend::BackendClient,
     resp: &mut serde_json::Value,
 ) {
-    if routed.navidrome_instance {
+    // Merge only for downloader backends (the knob marks downloaders); the
+    // navidrome instance's own getSong already carries replayGain.
+    if !routed.navidrome_instance {
         return;
     }
+    // Twin lives on the navidrome instance(s): the scan targets, not the
+    // knob-marked downloaders.
     let nav_indices: Vec<usize> = state
         .backends()
         .iter()
-        .filter(|b| b.navidrome_instance)
+        .filter(|b| b.is_scan_target())
         .map(|b| b.index)
         .collect();
     let twin = match navidrome::find_nav_twin(state.db(), id, &nav_indices).await {
@@ -467,6 +471,7 @@ mod replay_gain_merge_tests {
         (addr, hits)
     }
 
+    /// The navidrome instance: scan target (non-downloader, internal auth).
     fn nav_backend(url: &str) -> BackendClient {
         BackendClient::new_with_navidrome(
             0,
@@ -480,13 +485,14 @@ mod replay_gain_merge_tests {
             None,
             crate::config::SortExpectation::None,
             0.0,
-            true,
+            false,
             None,
         )
     }
 
+    /// The fiesta downloader: knob=true, passthrough auth.
     fn dz_backend() -> BackendClient {
-        BackendClient::new(
+        BackendClient::new_with_navidrome(
             1,
             "dz".into(),
             "http://dz-unused".into(),
@@ -495,6 +501,8 @@ mod replay_gain_merge_tests {
             None,
             crate::config::SortExpectation::None,
             0.0,
+            true,
+            None,
         )
     }
 
@@ -533,7 +541,7 @@ mod replay_gain_merge_tests {
             }
         });
 
-        merge_navidrome_replay_gain_for_tests(&db, &backends, &ext_ns, false, &mut resp).await;
+        merge_navidrome_replay_gain_for_tests(&db, &backends, &ext_ns, true, &mut resp).await;
 
         let rg = resp["song"]["replayGain"].clone();
         assert_eq!(
@@ -555,7 +563,7 @@ mod replay_gain_merge_tests {
         let dz = dz_backend();
         let backends = vec![dz];
 
-        merge_navidrome_replay_gain_for_tests(&db, &backends, &ext_ns, false, &mut resp).await;
+        merge_navidrome_replay_gain_for_tests(&db, &backends, &ext_ns, true, &mut resp).await;
 
         assert!(
             resp["song"].get("replayGain").is_none(),
@@ -563,8 +571,8 @@ mod replay_gain_merge_tests {
         );
     }
 
-    // RED: routed backend IS the navidrome instance — never merges (its own
-    // getSong already carries replayGain).
+    // RED: routed backend is NOT a downloader (it is the navidrome instance
+    // itself) — never merges (its own getSong already carries replayGain).
     #[tokio::test]
     async fn nav_routed_backend_skips_merge() {
         let (addr, hits) = mock_navidrome();
@@ -574,7 +582,7 @@ mod replay_gain_merge_tests {
         let nav = nav_backend(&format!("http://{addr}"));
         let backends = vec![nav];
 
-        merge_navidrome_replay_gain_for_tests(&db, &backends, &nav_ns, true, &mut resp).await;
+        merge_navidrome_replay_gain_for_tests(&db, &backends, &nav_ns, false, &mut resp).await;
 
         assert_eq!(hits.load(Ordering::SeqCst), 0, "no twin fetch when routed nav");
         assert!(
@@ -588,15 +596,15 @@ mod replay_gain_merge_tests {
         db: &SqlitePool,
         backends: &[BackendClient],
         ext_ns: &str,
-        routed_is_nav: bool,
+        routed_is_downloader: bool,
         resp: &mut serde_json::Value,
     ) {
-        if routed_is_nav {
+        if !routed_is_downloader {
             return;
         }
         let nav_indices: Vec<usize> = backends
             .iter()
-            .filter(|b| b.navidrome_instance)
+            .filter(|b| b.is_scan_target())
             .map(|b| b.index)
             .collect();
         let twin = match navidrome::find_nav_twin(db, ext_ns, &nav_indices).await {

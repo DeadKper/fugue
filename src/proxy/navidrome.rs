@@ -1,9 +1,12 @@
 //! Navidrome catalog overlay support.
 //!
-//! When a download completes through a downloader backend (octo-fiesta), the
-//! file lands in a directory navidrome mounts read-only. Navidrome does not
-//! watch the filesystem, so fugue schedules a debounced `startScan` on every
-//! backend marked `navidrome_instance = true`, using the dedicated admin
+//! When a download completes through a downloader backend (octo-fiesta, the
+//! backends marked `navidrome_instance = true`), the file lands in a
+//! directory navidrome mounts read-only. Navidrome does not watch the
+//! filesystem, so fugue schedules a debounced `startScan` against the
+//! navidrome instance(s) — the scan targets: every backend that is NOT a
+//! downloader and owns its own credentials (static/internal; passthrough
+//! fiestas are downloaders, never instances) — using the dedicated admin
 //! credentials from the environment (never the backend's own user). Once the
 //! scan returns, the navidrome cache is refreshed and dedup re-run so the new
 //! twin becomes resolvable immediately instead of waiting for the next
@@ -29,11 +32,20 @@ const SCAN_DEBOUNCE_SECS: u64 = 10;
 #[derive(Clone, Default)]
 pub struct ScanScheduler {
     pending: Arc<Mutex<()>>,
+    /// Number of triggers that actually scheduled a scan (observable in
+    /// tests; also a cheap liveness signal).
+    scheduled_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ScanScheduler {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Triggers that actually scheduled a scan (not coalesced ones).
+    pub fn scheduled_count(&self) -> usize {
+        self.scheduled_count
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Schedule a navidrome scan+refresh after the debounce window, unless one
@@ -44,6 +56,8 @@ impl ScanScheduler {
             debug!("navidrome scan already scheduled; coalescing trigger");
             return;
         };
+        self.scheduled_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(SCAN_DEBOUNCE_SECS)).await;
             scan_and_refresh(&db, &backends).await;
@@ -52,10 +66,12 @@ impl ScanScheduler {
     }
 }
 
-/// Fire `startScan` on every navidrome instance, then refresh its cache and
+/// Fire `startScan` on every scan target (the navidrome instances:
+/// non-downloader static/internal backends — NOT the knob-marked fiestas,
+/// which are passthrough downloaders), then refresh each target's cache and
 /// re-run dedup so the nav twin enters dedup_members immediately.
 async fn scan_and_refresh(db: &SqlitePool, backends: &[BackendClient]) {
-    for backend in backends.iter().filter(|b| b.navidrome_instance) {
+    for backend in backends.iter().filter(|b| b.is_scan_target()) {
         let Some((user, password)) = backend.scan_admin.clone() else {
             warn!(
                 "navidrome scan skipped for backend {}: no admin credentials",
@@ -100,7 +116,8 @@ async fn scan_and_refresh(db: &SqlitePool, backends: &[BackendClient]) {
 }
 
 /// Look up the nav twin of a namespaced ext- id: the fingerprint its track
-/// belongs to, restricted to members on navidrome_instance backends.
+/// belongs to, restricted to members on the navidrome instance backends
+/// (the scan targets, not the knob-marked downloaders).
 /// Conservative: only a single nav candidate is a match — several mean the
 /// group is ambiguous, and the caller falls through to the fiesta source.
 pub struct NavTwin {
@@ -158,6 +175,8 @@ pub async fn find_nav_twin(
 mod tests {
     use super::*;
 
+    /// A navidrome scan target: NOT a downloader (knob=false), static auth
+    /// with dedicated scan admin creds.
     fn nav_client(index: usize, name: &str, url: &str, admin: Option<(&str, &str)>) -> BackendClient {
         BackendClient::new_with_navidrome(
             index,
@@ -171,7 +190,7 @@ mod tests {
             None,
             crate::config::SortExpectation::None,
             0.0,
-            true,
+            false,
             admin.map(|(u, p)| (u.into(), p.into())),
         )
     }
@@ -270,6 +289,78 @@ mod tests {
         }
         let seen = hits.load(std::sync::atomic::Ordering::SeqCst);
         assert!(seen >= 2, "spaced triggers must each fire, got {seen}");
+    }
+
+    /// A downloader (fiesta): knob=true, passthrough auth.
+    fn fiesta_client(index: usize, name: &str, url: &str) -> BackendClient {
+        BackendClient::new_with_navidrome(
+            index,
+            name.into(),
+            url.into(),
+            crate::proxy::backend::AuthMode::Passthrough,
+            10,
+            None,
+            crate::config::SortExpectation::None,
+            0.0,
+            true,
+            None,
+        )
+    }
+
+    // RED (written before implementation): startScan must hit the scan
+    // TARGETS — the non-downloader backends with their own creds (the
+    // navidrome instances) — and NEVER the knob-marked fiestas (they are
+    // passthrough downloaders; a startScan against them would 401 loudly).
+    #[tokio::test]
+    async fn scan_hits_navidrome_target_not_fiesta() {
+        // Two mocks: one for the navidrome target, one for the fiesta — each
+        // counts the startScans it receives.
+        let (nav_url, nav_hits) = mock_startscan_counter();
+        let (fiesta_url, fiesta_hits) = mock_startscan_counter();
+
+        let db = test_db().await;
+        let nav = nav_client(0, "nav", &nav_url, Some(("admin", "pw")));
+        let fiesta = fiesta_client(1, "fiesta-dz", &fiesta_url);
+
+        scan_and_refresh(&db, &[nav, fiesta]).await;
+
+        assert_eq!(
+            nav_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "startScan must fire against the navidrome target"
+        );
+        assert_eq!(
+            fiesta_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "knob-marked fiestas are downloaders, never scan targets"
+        );
+    }
+
+    /// Mock that counts only startScan requests it receives.
+    fn mock_startscan_counter() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_server = hits.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.lines().next().unwrap_or("").contains("/rest/startScan") {
+                    hits_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let body = r#"{"subsonic-response":{"status":"ok"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), hits)
     }
 
     async fn test_db() -> SqlitePool {
