@@ -162,8 +162,9 @@ impl BackendClient {
     }
 
     /// Build the full URL with auth params and extra params encoded in the query string.
-    /// `source` supplies credentials for Passthrough backends; Static and
-    /// Internal backends sign with their own identity and ignore it.
+    /// `source` supplies credentials for Passthrough backends and, as
+    /// `AuthSource::Override`, for ANY auth_mode (navidrome scan admin creds);
+    /// otherwise Static and Internal backends sign with their own identity.
     fn build_url(
         &self,
         endpoint: &str,

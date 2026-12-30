@@ -140,26 +140,36 @@ async fn stream_with_fallback(
                         "stream overlay id={} -> navidrome twin on {}",
                         id, nav_backend.name
                     );
-                    let nav_suffix =
-                        cache_db::track_suffix(state.db(), &nav_original_id).await;
-                    match proxy_stream_prefer_file(
-                        state,
-                        nav_backend,
-                        endpoint,
-                        &nav_original_id,
-                        extra,
-                        range,
-                        nav_suffix.as_deref(),
-                        auth,
-                    )
-                    .await
-                    {
-                        Ok(resp) => return Ok(resp),
-                        Err(e) => {
-                            warn!(
-                                "stream overlay backend={} failed, falling back: {}",
-                                nav_backend.name, e
-                            );
+                    // Decode to the twin's RAW id for the wire: backends
+                    // receive plain Subsonic ids, namespacing is fugue-internal
+                    // scoping only (same as the dedup/sibling paths). Twin
+                    // unroutable (bad index/name mapping) → fall through to the
+                    // regular path below rather than failing the request.
+                    let nav_raw_id = route_to_backend(state, &nav_original_id)
+                        .map(|(_, raw)| raw)
+                        .ok();
+                    if let Some(nav_raw_id) = nav_raw_id {
+                        let nav_suffix =
+                            cache_db::track_suffix(state.db(), &nav_original_id).await;
+                        match proxy_stream_prefer_file(
+                            state,
+                            nav_backend,
+                            endpoint,
+                            &nav_raw_id,
+                            extra,
+                            range,
+                            nav_suffix.as_deref(),
+                            auth,
+                        )
+                        .await
+                        {
+                            Ok(resp) => return Ok(resp),
+                            Err(e) => {
+                                warn!(
+                                    "stream overlay backend={} failed, falling back: {}",
+                                    nav_backend.name, e
+                                );
+                            }
                         }
                     }
                 }
@@ -1100,6 +1110,159 @@ mod tests {
             )
             .await;
             assert!(!durations_agree(&db, &ext, None).await);
+        }
+
+        // --- Wire-level: the twin request must carry the RAW id ---
+
+        use crate::config::{AuthConfig, BackendConfig, Config, ServerConfig};
+        use crate::health::probe::HealthRegistry;
+        use crate::proxy::backend::AuthMode;
+        use crate::proxy::navidrome::ScanScheduler;
+        use crate::state::AppStateInner;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        /// Mock navidrome: records every request line it receives, answers
+        /// stream with audio bytes. The test asserts the outgoing id param.
+        fn mock_navidrome_wire(requests: Arc<StdMutex<Vec<String>>>) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(line) = req.lines().next() {
+                        requests.lock().unwrap().push(line.to_string());
+                    }
+                    let body = "AUDIOBYTES";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        fn nav_client_for(url: &str) -> BackendClient {
+            BackendClient::new_with_navidrome(
+                0,
+                "nav".into(),
+                url.into(),
+                AuthMode::Internal {
+                    username: "fugue-internal".into(),
+                    password: "pw".into(),
+                },
+                15,
+                None,
+                crate::config::SortExpectation::None,
+                0.0,
+                true,
+                None,
+            )
+        }
+
+        fn dz_client() -> BackendClient {
+            BackendClient::new(
+                1,
+                "dz".into(),
+                "http://dz-unused".into(),
+                AuthMode::Passthrough,
+                10,
+                None,
+                crate::config::SortExpectation::None,
+                0.0,
+            )
+        }
+
+        // RED (written before implementation): the overlay's outgoing stream
+        // request to navidrome must carry the twin's RAW id ("nav-track-1"),
+        // never the namespaced id (base64 "MDpvbmF2..." would 404 upstream).
+        #[tokio::test]
+        async fn overlay_sends_raw_twin_id_on_the_wire() {
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let nav_url = mock_navidrome_wire(requests.clone());
+            let db = test_db().await;
+            let ext = seed_track(
+                &db, 1, "dz-track-1", "Wire Song", "Wire Artist", "Wire Album", Some(1),
+                Some(180),
+            )
+            .await;
+            let nav = seed_track(
+                &db, 0, "nav-track-1", "Wire Song", "Wire Artist", "Wire Album", Some(1),
+                Some(181),
+            )
+            .await;
+            let fingerprint =
+                matcher::track_fingerprint("Wire Artist", "Wire Album", "Wire Song", Some(1));
+            matcher::upsert_dedup_group(&db, &fingerprint, "track").await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &ext, 1, None, None)
+                .await
+                .unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &nav, 0, None, None)
+                .await
+                .unwrap();
+
+            let config = Config {
+                server: ServerConfig {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    log_level: "info".into(),
+                    report_version: "0.66.0".into(),
+                },
+                backends: vec![BackendConfig {
+                    name: "nav".into(),
+                    url: nav_url.clone(),
+                    username: None,
+                    password: None,
+                    auth_mode: Some("internal".into()),
+                    weight: 15,
+                    quirks: None,
+                    search_sorted_by: None,
+                    search_boost: None,
+                    navidrome_instance: Some(true),
+                }],
+                auth: AuthConfig {
+                    users: vec![],
+                    relay: None,
+                    internal: None,
+                },
+                cache: Default::default(),
+                social: Default::default(),
+                scoring: Default::default(),
+            };
+            let backends = vec![nav_client_for(&nav_url), dz_client()];
+            let state = AppState::new(config, backends, db, HealthRegistry::new());
+
+            let resp = stream_with_fallback(
+                &state,
+                &ext,
+                "stream",
+                &[],
+                None,
+                &crate::proxy::backend::AuthSource::None,
+            )
+            .await
+            .expect("overlay stream must succeed through the twin");
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+            let seen = requests.lock().unwrap().clone();
+            let stream_req = seen
+                .iter()
+                .find(|line| line.contains("/rest/stream"))
+                .expect("a stream request must reach the nav mock");
+            assert!(
+                stream_req.contains("id=nav-track-1"),
+                "outgoing id must be the twin's RAW id, got: {stream_req}"
+            );
+            assert!(
+                !stream_req.contains("id=MQ"),
+                "namespaced twin id must never hit the wire: {stream_req}"
+            );
         }
     }
 }
