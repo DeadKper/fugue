@@ -689,6 +689,16 @@ pub async fn track_suffix(db: &SqlitePool, namespaced_id: &str) -> Option<String
     row.and_then(|(suffix,)| suffix.filter(|value| !value.is_empty()))
 }
 
+/// Cached duration in seconds for a namespaced track id.
+pub async fn track_duration(db: &SqlitePool, namespaced_id: &str) -> Option<i64> {
+    let row: Option<(Option<i64>,)> = sqlx::query_as("SELECT duration FROM tracks WHERE id = ?")
+        .bind(namespaced_id)
+        .fetch_optional(db)
+        .await
+        .ok()?;
+    row.and_then(|(duration,)| duration)
+}
+
 /// Get total counts for cache status.
 pub async fn cache_stats(db: &SqlitePool) -> Result<(i64, i64, i64), FugueError> {
     let artists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM artists")

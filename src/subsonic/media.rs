@@ -9,6 +9,7 @@ use crate::dedup::resolver;
 use crate::error::FugueError;
 use crate::id::is_dedup_id;
 use crate::proxy::backend::{AuthSource, BackendClient};
+use crate::proxy::navidrome;
 use crate::proxy::router::route_to_backend;
 use crate::proxy::stream::proxy_stream;
 use crate::social::bandwidth;
@@ -127,8 +128,43 @@ async fn stream_with_fallback(
 
         Err(last_err.unwrap_or_else(|| FugueError::NotFound("All dedup sources failed".into())))
     } else {
-        // Regular ID — try direct route first
+        // Regular ID — try direct route first. For a downloader backend, an
+        // existing navidrome twin is preferred: navidrome is the playback
+        // overlay (D4), the downloader is bytes-of-last-resort.
         let (backend, original_id) = route_to_backend(state, id)?;
+        if !backend.navidrome_instance {
+            match navidrome_overlay_source(state, id).await {
+                Ok(Some((nav_backend, nav_original_id))) => {
+                    debug!(
+                        "stream overlay id={} -> navidrome twin on {}",
+                        id, nav_backend.name
+                    );
+                    let nav_suffix =
+                        cache_db::track_suffix(state.db(), &nav_original_id).await;
+                    match proxy_stream_prefer_file(
+                        nav_backend,
+                        endpoint,
+                        &nav_original_id,
+                        extra,
+                        range,
+                        nav_suffix.as_deref(),
+                        auth,
+                    )
+                    .await
+                    {
+                        Ok(resp) => return Ok(resp),
+                        Err(e) => {
+                            warn!(
+                                "stream overlay backend={} failed, falling back: {}",
+                                nav_backend.name, e
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => debug!("stream overlay lookup failed, falling back: {}", e),
+            }
+        }
         debug!("stream id={} -> backend={}", id, backend.name);
         let suffix = cache_db::track_suffix(state.db(), id).await;
         match proxy_stream_prefer_file(
@@ -402,6 +438,64 @@ fn asks_for_transcode(extra: &[(String, String)]) -> bool {
             && value != "raw"
             && value != "0"
     })
+}
+
+/// The playback overlay: resolve the ext- id's navidrome twin, if any, when
+/// the track has already been cataloged by a navidrome_instance backend.
+/// Conservative by design: a single healthy twin whose duration is within
+/// 5 s of the ext- id's is the only match — anything else falls through to
+/// the downloader (covers and rerecorded versions must not cross-match).
+/// Navidrome never affects search positioning; this touches playback only.
+async fn navidrome_overlay_source<'a>(
+    state: &'a AppState,
+    id: &str,
+) -> Result<Option<(&'a BackendClient, String)>, FugueError> {
+    let nav_indices: Vec<usize> = state
+        .backends()
+        .iter()
+        .filter(|b| b.navidrome_instance)
+        .map(|b| b.index)
+        .collect();
+    let Some(twin) = navidrome::find_nav_twin(state.db(), id, &nav_indices).await? else {
+        return Ok(None);
+    };
+    let Some(nav_backend) = state.backend(twin.backend_idx) else {
+        return Ok(None);
+    };
+    // Duration gate: compare the twin's cached duration against the ext-
+    // id's. A cover or alternate version with the same title/artist usually
+    // differs here (the fingerprint matcher is title+artist+album+track
+    // based; the duration is the second opinion).
+    if !durations_agree(state.db(), id, twin.duration).await {
+        debug!(
+            "stream overlay twin duration differs >{}s from ext- id; falling through",
+            DURATION_TOLERANCE_SECS
+        );
+        return Ok(None);
+    }
+    if !state.health().is_available(twin.backend_idx) {
+        debug!(
+            "stream overlay backend {} unavailable; falling through",
+            nav_backend.name
+        );
+        return Ok(None);
+    }
+    Ok(Some((nav_backend, twin.namespaced_id)))
+}
+
+const DURATION_TOLERANCE_SECS: i64 = 5;
+
+async fn durations_agree(
+    db: &sqlx::SqlitePool,
+    ext_id: &str,
+    twin_duration: Option<i64>,
+) -> bool {
+    let (Some(twin), Some(ext)) = (twin_duration, cache_db::track_duration(db, ext_id).await)
+    else {
+        // Either side unknown: no second opinion. Conservative = fall through.
+        return false;
+    };
+    (twin - ext).abs() <= DURATION_TOLERANCE_SECS
 }
 
 /// Find all sibling namespaced IDs for a track that belongs to a dedup group.
@@ -739,5 +833,226 @@ mod tests {
         assert!(plan.retry_file_when_range_ignored);
         assert!(param(&plan.file_extra, "format").is_none());
         assert_eq!(plan.file_range.as_deref(), Some("bytes=500-"));
+    }
+
+    // --- Playback overlay (nav-first) ---
+
+    mod overlay {
+        use super::*;
+        use crate::dedup::matcher;
+        use crate::id::encode_id;
+        use sqlx::SqlitePool;
+
+        async fn test_db() -> SqlitePool {
+            let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            // tracks.backend_idx has an FK to backends(idx); register the rows
+            // the tests reference (0, 1, 2) so track seeds satisfy it.
+            for (idx, name) in [(0, "nav"), (1, "dz"), (2, "dz2")] {
+                sqlx::query("INSERT INTO backends (idx, name, url) VALUES (?, ?, ?)")
+                    .bind(idx)
+                    .bind(name)
+                    .bind(format!("http://{name}"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            pool
+        }
+
+        async fn seed_track(
+            db: &SqlitePool,
+            backend_idx: usize,
+            raw_id: &str,
+            title: &str,
+            artist: &str,
+            album: &str,
+            track: Option<i64>,
+            duration: Option<i64>,
+        ) -> String {
+            let namespaced = encode_id(backend_idx, raw_id);
+            crate::cache::db::upsert_track(
+                db,
+                &namespaced,
+                backend_idx,
+                raw_id,
+                title,
+                Some(artist),
+                Some(album),
+                None,
+                track,
+                duration,
+                Some(320),
+                Some("audio/flac"),
+                Some("flac"),
+                "{}",
+            )
+            .await
+            .unwrap();
+            namespaced
+        }
+
+        // RED (written before implementation): with a navidrome twin in the
+        // dedup group, resolve returns the nav member first when nav is
+        // healthy; falls through when nav is unavailable.
+        #[tokio::test]
+        async fn single_nav_twin_is_resolved() {
+            let db = test_db().await;
+            let ext = seed_track(
+                &db, 1, "dz-track-1", "Rockin' Around The Christmas Tree",
+                "Brenda Lee", "Merry Christmas From Brenda Lee", Some(1), Some(165),
+            )
+            .await;
+            let nav = seed_track(
+                &db, 0, "nav-track-1", "Rockin' Around The Christmas Tree",
+                "Brenda Lee", "Merry Christmas From Brenda Lee", Some(1), Some(166),
+            )
+            .await;
+            let fingerprint = matcher::track_fingerprint(
+                "Brenda Lee",
+                "Merry Christmas From Brenda Lee",
+                "Rockin' Around The Christmas Tree",
+                Some(1),
+            );
+            matcher::upsert_dedup_group(&db, &fingerprint, "track").await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &ext, 1, Some(320), Some("flac"))
+                .await
+                .unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &nav, 0, Some(256), Some("m4a"))
+                .await
+                .unwrap();
+
+            let twin = navidrome::find_nav_twin(&db, &ext, &[0]).await.unwrap().unwrap();
+            assert_eq!(twin.namespaced_id, nav);
+            assert_eq!(twin.backend_idx, 0);
+        }
+
+        // RED: two distinct songs (same artist+title, different album/track
+        // number — the two Brenda Lee entries) must not cross-match. Their
+        // fingerprints differ, so each resolves to its own twin or none.
+        #[tokio::test]
+        async fn same_title_different_album_do_not_cross_match() {
+            let db = test_db().await;
+            let fp_a = matcher::track_fingerprint(
+                "Brenda Lee",
+                "Merry Christmas From Brenda Lee",
+                "Rockin' Around The Christmas Tree",
+                Some(5),
+            );
+            let fp_b = matcher::track_fingerprint(
+                "Brenda Lee",
+                "Rockin' Around The Christmas Tree (single)",
+                "Rockin' Around The Christmas Tree",
+                Some(1),
+            );
+            assert_ne!(fp_a, fp_b, "distinct albums/track numbers must not share a fingerprint");
+
+            // And the twin lookup itself never reaches across fingerprints:
+            // a member of group A is not returned as the twin of a group-B id.
+            let a = seed_track(
+                &db, 1, "dz-a", "Rockin' Around The Christmas Tree",
+                "Brenda Lee", "Merry Christmas From Brenda Lee", Some(5), Some(165),
+            )
+            .await;
+            let b = seed_track(
+                &db, 0, "nav-b", "Rockin' Around The Christmas Tree",
+                "Brenda Lee", "Rockin' Around The Christmas Tree (single)", Some(1), Some(128),
+            )
+            .await;
+            matcher::upsert_dedup_group(&db, &fp_a, "track").await.unwrap();
+            matcher::upsert_dedup_member(&db, &fp_a, &a, 1, None, None).await.unwrap();
+            matcher::upsert_dedup_group(&db, &fp_b, "track").await.unwrap();
+            matcher::upsert_dedup_member(&db, &fp_b, &b, 0, None, None).await.unwrap();
+
+            let twin = navidrome::find_nav_twin(&db, &a, &[0]).await.unwrap();
+            assert!(
+                twin.is_none(),
+                "group-A id must not resolve to the group-B nav twin"
+            );
+        }
+
+        // RED: conservative fallbacks — more than one nav candidate, or a nav
+        // duration differing >5 s from the ext- id's, resolves to no twin
+        // (the caller then serves fiesta bytes).
+        #[tokio::test]
+        async fn multiple_nav_candidates_refuse_to_pick() {
+            let db = test_db().await;
+            let ext = seed_track(
+                &db, 1, "dz-x", "Same Song", "Same Artist", "Same Album", Some(1), Some(200),
+            )
+            .await;
+            let nav1 = seed_track(
+                &db, 0, "nav-1", "Same Song", "Same Artist", "Same Album", Some(1), Some(200),
+            )
+            .await;
+            let nav2 = seed_track(
+                &db, 2, "nav-2", "Same Song", "Same Artist", "Same Album", Some(1), Some(200),
+            )
+            .await;
+            let fingerprint =
+                matcher::track_fingerprint("Same Artist", "Same Album", "Same Song", Some(1));
+            matcher::upsert_dedup_group(&db, &fingerprint, "track").await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &ext, 1, None, None).await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &nav1, 0, None, None).await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &nav2, 2, None, None).await.unwrap();
+
+            let twin = navidrome::find_nav_twin(&db, &ext, &[0, 2]).await.unwrap();
+            assert!(twin.is_none(), "ambiguous twin set must fall through");
+        }
+
+        #[tokio::test]
+        async fn duration_beyond_tolerance_refuses_the_twin() {
+            let db = test_db().await;
+            let ext = seed_track(
+                &db, 1, "dz-d", "Live Version", "Artist", "Album", Some(1), Some(180),
+            )
+            .await;
+            let nav = seed_track(
+                &db, 0, "nav-d", "Live Version", "Artist", "Album", Some(1), Some(300),
+            )
+            .await;
+            let fingerprint =
+                matcher::track_fingerprint("Artist", "Album", "Live Version", Some(1));
+            matcher::upsert_dedup_group(&db, &fingerprint, "track").await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &ext, 1, None, None).await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &nav, 0, None, None).await.unwrap();
+
+            let twin = navidrome::find_nav_twin(&db, &ext, &[0]).await.unwrap().unwrap();
+            assert!(!durations_agree(&db, &ext, twin.duration).await,
+                "120 s duration gap must refuse the twin");
+        }
+
+        #[tokio::test]
+        async fn duration_within_tolerance_accepts_the_twin() {
+            let db = test_db().await;
+            let ext = seed_track(
+                &db, 1, "dz-e", "Song", "Artist", "Album", Some(1), Some(180),
+            )
+            .await;
+            let nav = seed_track(
+                &db, 0, "nav-e", "Song", "Artist", "Album", Some(1), Some(183),
+            )
+            .await;
+            let fingerprint = matcher::track_fingerprint("Artist", "Album", "Song", Some(1));
+            matcher::upsert_dedup_group(&db, &fingerprint, "track").await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &ext, 1, None, None).await.unwrap();
+            matcher::upsert_dedup_member(&db, &fingerprint, &nav, 0, None, None).await.unwrap();
+
+            let twin = navidrome::find_nav_twin(&db, &ext, &[0]).await.unwrap().unwrap();
+            assert!(durations_agree(&db, &ext, twin.duration).await);
+        }
+
+        #[tokio::test]
+        async fn missing_duration_on_either_side_refuses() {
+            let db = test_db().await;
+            // Twin known, ext- duration unknown -> no second opinion, refuse.
+            assert!(!durations_agree(&db, "absent-id", Some(180)).await);
+            // Ext- known, twin unknown -> refuse.
+            let ext = seed_track(
+                &db, 1, "dz-f", "Song", "Artist", "Album", Some(1), Some(180),
+            )
+            .await;
+            assert!(!durations_agree(&db, &ext, None).await);
+        }
     }
 }
