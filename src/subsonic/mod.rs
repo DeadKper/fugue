@@ -184,7 +184,6 @@ pub fn router() -> Router<AppState> {
         "/admin/party-resolve-track",
         any(system::admin_party_resolve_track),
     );
-    let r = r.route("/auth/login", post(session::login_handler));
     // Catch-all for unknown /rest/ endpoints — log and return proper Subsonic error
     let r = r.fallback(fallback_handler);
     r.layer(middleware::from_fn(params::merge_post_form_params))

@@ -101,25 +101,8 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         // Relay mode: validate against the relay endpoint, per request.
         // Token-based client creds (u/t/s) map to ClientAuth::ApiKey
         // (md5 is unrecoverable), which cannot be relayed to passthrough
-        // backends. Feishin-as-Navidrome builds those tokens from our
-        // /auth/login response's subsonicToken/subsonicSalt — the live
-        // session holds the plaintext, so resolve through the session
-        // first to keep full multi-backend fanout.
-        let auth_config = &state.config().auth;
-        if let (Some(t), Some(s), Some(username_ref)) =
-            (params.get("t"), params.get("s"), params.get("u"))
-        {
-            if let Some(creds) =
-                crate::subsonic::session::resolve_session_creds(state, username_ref, t, s).await
-            {
-                debug!("auth ok user={} method=session-token", username);
-                return Ok(AuthenticatedUser {
-                    username,
-                    client_auth: Some(creds),
-                });
-            }
-        }
-        if let Some(relay) = &auth_config.relay {
+        // backends.
+        if let Some(relay) = &state.config().auth.relay {
             relay_validate(state.http_client(), &relay.url, &params).await?;
             debug!("auth ok user={} method=relay", username);
             return Ok(AuthenticatedUser {
@@ -129,7 +112,9 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         }
 
         // Legacy config-users mode (no relay configured).
-        let user = auth_config
+        let user = state
+            .config()
+            .auth
             .users
             .iter()
             .find(|u| u.username == username)
