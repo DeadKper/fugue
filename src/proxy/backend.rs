@@ -67,6 +67,14 @@ pub struct BackendClient {
     pub sort_expectation: config::SortExpectation,
     /// Additive RRF numerator boost for search ranking (default 0).
     pub search_boost: f64,
+    /// This backend is the navidrome instance that catalogs downloader files
+    /// (config knob `navidrome_instance = true`). Playback overlay and RG
+    /// merge consult it; the scan trigger targets it.
+    pub navidrome_instance: bool,
+    /// Dedicated admin creds for navidrome `startScan`, resolved from the
+    /// environment at startup. Never the backend's own user (that account is
+    /// a possibly-non-admin client account).
+    pub scan_admin: Option<(String, String)>,
     http: Client,
 }
 
@@ -80,6 +88,33 @@ impl BackendClient {
         quirks: Option<&str>,
         sort_expectation: config::SortExpectation,
         search_boost: f64,
+    ) -> Self {
+        Self::new_with_navidrome(
+            index,
+            name,
+            base_url,
+            auth_mode,
+            weight,
+            quirks,
+            sort_expectation,
+            search_boost,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_navidrome(
+        index: usize,
+        name: String,
+        base_url: String,
+        auth_mode: AuthMode,
+        weight: i32,
+        quirks: Option<&str>,
+        sort_expectation: config::SortExpectation,
+        search_boost: f64,
+        navidrome_instance: bool,
+        scan_admin: Option<(String, String)>,
     ) -> Self {
         let base_url = base_url.trim_end_matches('/').to_string();
         let quirks = BackendQuirks::detect(&base_url, quirks);
@@ -106,6 +141,8 @@ impl BackendClient {
             quirks,
             sort_expectation,
             search_boost,
+            navidrome_instance,
+            scan_admin,
             http,
         }
     }

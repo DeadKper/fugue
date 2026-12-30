@@ -260,7 +260,11 @@ fn build_backends(config: &Config) -> Vec<BackendClient> {
         .iter()
         .enumerate()
         .map(|(i, bc)| {
-            BackendClient::new(
+            // Admin creds were validated at startup; unwrap mirrors that.
+            let scan_admin = bc.navidrome_admin_creds().ok().filter(|(u, p)| {
+                !u.is_empty() || !p.is_empty()
+            });
+            BackendClient::new_with_navidrome(
                 i,
                 bc.name.clone(),
                 bc.url.clone(),
@@ -270,6 +274,8 @@ fn build_backends(config: &Config) -> Vec<BackendClient> {
                 bc.sort_expectation()
                     .unwrap_or(config::SortExpectation::None),
                 bc.search_boost().unwrap_or(0.0),
+                bc.is_navidrome_instance(),
+                scan_admin,
             )
         })
         .collect()
@@ -776,7 +782,10 @@ async fn check(config: Config) -> anyhow::Result<()> {
     info!("Checking {} backend(s)...", config.backends.len());
 
     for (i, bc) in config.backends.iter().enumerate() {
-        let client = BackendClient::new(
+        let scan_admin = bc.navidrome_admin_creds().ok().filter(|(u, p)| {
+            !u.is_empty() || !p.is_empty()
+        });
+        let client = BackendClient::new_with_navidrome(
             i,
             bc.name.clone(),
             bc.url.clone(),
@@ -786,6 +795,8 @@ async fn check(config: Config) -> anyhow::Result<()> {
             bc.sort_expectation()
                 .unwrap_or(config::SortExpectation::None),
             bc.search_boost().unwrap_or(0.0),
+            bc.is_navidrome_instance(),
+            scan_admin,
         );
 
         match client.probe_login().await {

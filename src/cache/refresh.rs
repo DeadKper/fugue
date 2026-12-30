@@ -89,7 +89,7 @@ async fn refresh_all(db: &SqlitePool, backends: &[BackendClient], incremental: b
 }
 
 /// Refresh a single backend. Returns true if anything changed.
-async fn refresh_backend(
+pub async fn refresh_backend(
     db: &SqlitePool,
     backend: &BackendClient,
     incremental: bool,

@@ -34,6 +34,7 @@
 
 pub mod backend;
 pub mod fanout;
+pub mod navidrome;
 pub mod quirks;
 pub mod router;
 pub mod stream;
