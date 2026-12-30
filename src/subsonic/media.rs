@@ -105,6 +105,7 @@ async fn stream_with_fallback(
 
             let suffix = cache_db::track_suffix(state.db(), &source.namespaced_id).await;
             match proxy_stream_prefer_file(
+                state,
                 backend,
                 endpoint,
                 &original_id,
@@ -142,6 +143,7 @@ async fn stream_with_fallback(
                     let nav_suffix =
                         cache_db::track_suffix(state.db(), &nav_original_id).await;
                     match proxy_stream_prefer_file(
+                        state,
                         nav_backend,
                         endpoint,
                         &nav_original_id,
@@ -168,6 +170,7 @@ async fn stream_with_fallback(
         debug!("stream id={} -> backend={}", id, backend.name);
         let suffix = cache_db::track_suffix(state.db(), id).await;
         match proxy_stream_prefer_file(
+            state,
             backend,
             endpoint,
             &original_id,
@@ -206,6 +209,7 @@ async fn stream_with_fallback(
                         debug!("stream dedup fallback trying backend={}", sib_backend.name);
                         let suffix = cache_db::track_suffix(state.db(), sibling_id).await;
                         match proxy_stream_prefer_file(
+                            state,
                             sib_backend,
                             endpoint,
                             &sib_original_id,
@@ -307,7 +311,9 @@ fn plan_stream(
 
 /// Subfin turns `format` / `maxBitRate` into a Jellyfin transcode and forwards
 /// that call's HTTP status. A 404 there is often the transcode, not the file.
+#[allow(clippy::too_many_arguments)]
 async fn proxy_stream_prefer_file(
+    state: &AppState,
     backend: &BackendClient,
     endpoint: &str,
     original_id: &str,
@@ -316,12 +322,32 @@ async fn proxy_stream_prefer_file(
     file_suffix: Option<&str>,
     auth: &AuthSource,
 ) -> Result<Response, FugueError> {
-    if endpoint != "stream" {
+    if endpoint != "stream" && endpoint != "download" {
         let params = build_stream_params(original_id, extra);
         return proxy_stream(backend, endpoint, &params, range, auth).await;
     }
 
-    let plan = plan_stream(extra, range, file_suffix);
+    let plan = if endpoint == "stream" {
+        plan_stream(extra, range, file_suffix)
+    } else {
+        // download: byte-range of the raw file, no transcode logic.
+        StreamPlan {
+            extra: extra.to_vec(),
+            range: range.map(str::to_string),
+            retry_file_when_range_ignored: false,
+            file_extra: Vec::new(),
+            fallback_to_file: false,
+            file_range: None,
+        }
+    };
+
+    // Completion signal for the navidrome scan trigger: a successful
+    // non-ranged (whole-file) response. A ranged request is a client seek on
+    // an already-downloaded file; a download just completed is always the
+    // full file. The scheduler is debounced, so this stays cheap.
+    let full_completion = range.is_none();
+
+    let params = build_stream_params(original_id, &plan.extra);
     debug!(
         "stream plan backend={} id={} range={} time_seek={} file_suffix={:?}",
         backend.name,
@@ -330,7 +356,6 @@ async fn proxy_stream_prefer_file(
         param(&plan.extra, "timeOffset").is_some(),
         file_suffix
     );
-    let params = build_stream_params(original_id, &plan.extra);
     match proxy_stream(backend, endpoint, &params, plan.range.as_deref(), auth).await {
         Ok(resp) if plan.retry_file_when_range_ignored && range_ignored(&resp) => {
             warn!(
@@ -358,7 +383,12 @@ async fn proxy_stream_prefer_file(
                 }
             }
         }
-        Ok(resp) => Ok(resp),
+        Ok(resp) => {
+            if full_completion {
+                schedule_navidrome_scan(state, backend);
+            }
+            Ok(resp)
+        }
         Err(err) if plan.fallback_to_file => {
             warn!(
                 "stream backend={} id={} failed ({}); retrying the original file",
@@ -376,6 +406,23 @@ async fn proxy_stream_prefer_file(
         }
         Err(err) => Err(err),
     }
+}
+
+/// A full file just streamed/downloaded through a downloader backend: the
+/// bytes now exist in the directory navidrome mounts, so schedule the
+/// debounced scan+refresh. Never on the navidrome backend itself (its files
+/// are already cataloged) and never blocking the response.
+fn schedule_navidrome_scan(state: &AppState, backend: &BackendClient) {
+    if backend.navidrome_instance {
+        return;
+    }
+    if !state.backends().iter().any(|b| b.navidrome_instance) {
+        return;
+    }
+    state.scan_scheduler().schedule(
+        state.db().clone(),
+        state.backends().to_vec(),
+    );
 }
 
 fn range_ignored(resp: &Response) -> bool {

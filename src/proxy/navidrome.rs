@@ -180,7 +180,8 @@ mod tests {
     // window must coalesce to exactly one startScan call.
     #[tokio::test]
     async fn debounce_coalesces_burst_into_one_scan() {
-        // Counting mock navidrome: reply ok to every request, count them.
+        // Counting mock navidrome: reply ok to every request; count only
+        // startScan calls (the post-scan refresh makes other requests).
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -189,8 +190,11 @@ mod tests {
             use std::io::{Read, Write};
             while let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf);
-                hits_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.lines().next().unwrap_or("").contains("/rest/startScan") {
+                    hits_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 let body = r#"{"subsonic-response":{"status":"ok","scanCount":1}}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}",
@@ -205,26 +209,26 @@ mod tests {
         let nav = nav_client(0, "nav", &format!("http://{addr}"), Some(("admin", "pw")));
 
         let scheduler = ScanScheduler::new();
-        // A burst of 5 triggers inside the window.
+        // A burst of 5 triggers inside the window must coalesce to 1 startScan.
         for _ in 0..5 {
             scheduler.schedule(db.clone(), vec![nav.clone()]);
         }
 
-        // One scan fires after the window; allow generous margin for the
-        // refresh crawl (which makes more requests — all counted here — but
-        // the assertion is that scheduling itself fired, not the count of 0).
-        tokio::time::sleep(Duration::from_secs(SCAN_DEBOUNCE_SECS + 2)).await;
+        // The one scan fires after the window (plus refresh crawl time).
+        tokio::time::sleep(Duration::from_secs(SCAN_DEBOUNCE_SECS + 5)).await;
         let seen = hits.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(seen >= 1, "scan must fire after the debounce window");
-        // Coalescing is the scheduler's single-flight lock; assert it held by
-        // checking no more than one scan task could pass the try_lock: fire
-        // again after the window and confirm the lock was released.
+        assert_eq!(
+            seen, 1,
+            "a burst of triggers must coalesce to exactly one startScan, got {seen}"
+        );
+
+        // After the pending scan completed, the scheduler re-arms.
         scheduler.schedule(db.clone(), vec![nav.clone()]);
-        tokio::time::sleep(Duration::from_secs(SCAN_DEBOUNCE_SECS + 2)).await;
+        tokio::time::sleep(Duration::from_secs(SCAN_DEBOUNCE_SECS + 5)).await;
         let seen_after = hits.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(
-            seen_after > seen,
-            "scheduler must re-arm after the pending scan completes"
+        assert_eq!(
+            seen_after, 2,
+            "scheduler must re-arm after the pending scan completes, got {seen_after}"
         );
     }
 
@@ -239,8 +243,11 @@ mod tests {
             use std::io::{Read, Write};
             while let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf);
-                hits_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.lines().next().unwrap_or("").contains("/rest/startScan") {
+                    hits_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 let body = r#"{"subsonic-response":{"status":"ok"}}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}",
@@ -257,7 +264,9 @@ mod tests {
         let scheduler = ScanScheduler::new();
         for _ in 0..2 {
             scheduler.schedule(db.clone(), vec![nav.clone()]);
-            tokio::time::sleep(Duration::from_secs(SCAN_DEBOUNCE_SECS + 2)).await;
+            // Past the window AND past the in-scan 2 s settle, so the guard is
+            // released and the second trigger schedules its own scan.
+            tokio::time::sleep(Duration::from_secs(SCAN_DEBOUNCE_SECS + 4)).await;
         }
         let seen = hits.load(std::sync::atomic::Ordering::SeqCst);
         assert!(seen >= 2, "spaced triggers must each fire, got {seen}");

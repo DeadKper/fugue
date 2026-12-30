@@ -15,6 +15,7 @@ use sqlx::SqlitePool;
 use crate::config::Config;
 use crate::health::probe::HealthRegistry;
 use crate::proxy::backend::BackendClient;
+use crate::proxy::navidrome::ScanScheduler;
 use crate::social::bandwidth::BandwidthTracker;
 use crate::social::service::SocialHandle;
 
@@ -36,6 +37,8 @@ pub struct AppStateInner {
     pub iroh: OnceLock<Endpoint>,
     pub social: OnceLock<SocialHandle>,
     pub bandwidth: BandwidthTracker,
+    /// Debounced navidrome scan scheduler (one in-flight scan window).
+    pub scan_scheduler: ScanScheduler,
 }
 
 impl AppState {
@@ -55,6 +58,7 @@ impl AppState {
                 iroh: OnceLock::new(),
                 social: OnceLock::new(),
                 bandwidth: BandwidthTracker::new(),
+                scan_scheduler: ScanScheduler::new(),
             }),
         }
     }
@@ -107,5 +111,9 @@ impl AppState {
 
     pub fn node_id(&self) -> Option<String> {
         self.inner.iroh.get().map(|e| e.id().to_string())
+    }
+
+    pub fn scan_scheduler(&self) -> &ScanScheduler {
+        &self.inner.scan_scheduler
     }
 }
