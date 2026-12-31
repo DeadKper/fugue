@@ -134,17 +134,18 @@ pub async fn search3(
         query, artist_count, album_count, song_count, artist_offset, album_offset, song_offset
     );
 
-    // Cache path has no offset params: skip it whenever any offset > 0.
-    // An empty query is a catalog dump, not a search: the fiestas' upstream
-    // shims answer it with a single arbitrary row, so it must come from the
-    // cache (fed by backend refreshes) or clients' library sync collapses.
+    // Search terms ALWAYS go live to every backend — the cache is a stale
+    // slice of the provider catalogs and would mask fresh results (live
+    // regression: 'feel good inc' served 1 cached download instead of the
+    // live fiesta fanout). Only the empty query, a catalog dump rather than
+    // a search, is served from the cache: the fiestas' upstream shims answer
+    // it with a single arbitrary row, so clients' library sync would
+    // collapse without the seeded enumeration cache.
     let catalog_dump = query.is_empty();
-    if (catalog_dump || !query.is_empty()) && artist_offset == 0 && album_offset == 0 && song_offset == 0 {
-        if let Ok((artists, albums, songs)) = if catalog_dump {
+    if catalog_dump && artist_offset == 0 && album_offset == 0 && song_offset == 0 {
+        if let Ok((artists, albums, songs)) =
             cache_db::browse_cached(state.db(), artist_count, album_count, song_count).await
-        } else {
-            cache_db::search_cached(state.db(), &query, artist_count, album_count, song_count).await
-        } {
+        {
             if !artists.is_empty() || !albums.is_empty() || !songs.is_empty() {
                 debug!("search3 serving from cache");
                 let mut body = json!({
@@ -371,6 +372,72 @@ mod search3_fanout_tests {
             requests.lock().unwrap().len() > 0,
             "backend must have been called"
         );
+    }
+
+    // Regression (live incident 2026-12-31): a term query with a CACHE
+    // MATCH must still fan out live — the seeded enumeration cache made the
+    // short-circuit fire on nearly every search, serving 1 stale downloaded
+    // song instead of the live fiesta catalog for 'feel good inc'. Search
+    // terms never come from the cache; only the empty query does.
+    #[tokio::test]
+    async fn cache_hit_still_fans_out_to_backends() {
+        let db = test_db().await;
+        let (url, requests) = mock_backend();
+        // Seed a cached track that matches the query exactly.
+        let namespaced = crate::id::encode_id(1, "cached-1");
+        crate::cache::db::upsert_track(
+            &db,
+            &namespaced,
+            1,
+            "cached-1",
+            "feel good inc",
+            Some("Gorillaz"),
+            Some("Demon Days"),
+            None,
+            Some(1),
+            Some(200),
+            Some(320),
+            Some("audio/flac"),
+            Some("flac"),
+            "{}",
+        )
+        .await
+        .unwrap();
+        let state = AppState::new(
+            test_config(),
+            vec![backend_client(1, &url)],
+            db,
+            HealthRegistry::new(),
+        );
+        let auth = FlexAuth {
+            username: "probe".into(),
+            auth_source: AuthSource::Client(ClientAuth::Plain {
+                username: "u".into(),
+                password: "p".into(),
+            }),
+        };
+        let params = SubsonicParams {
+            username: "probe".into(),
+            version: "1.16.1".into(),
+            client: "probe".into(),
+            format: crate::subsonic::params::ResponseFormat::Json,
+            raw: [
+                ("query".to_string(), "feel good inc".to_string()),
+                ("songCount".to_string(), "10".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let resp = search3(auth, State(state), params).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_response().into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let hits = requests.lock().unwrap().len();
+        assert!(hits >= 1, "cache hit must NOT skip the fanout (backend hit {hits} times)");
+        let songs = json["subsonic-response"]["searchResult3"]["song"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(songs.len(), 3, "live backend answer must win, not the cached row; got {json}");
     }
 
     // Regression (live incident 2026-12-30, ink sync): an empty query is a
